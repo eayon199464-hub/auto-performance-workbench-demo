@@ -110,11 +110,15 @@
   }
   function syncMetrics(db) {
     const copied = new Set();
-    for (const v of [...state.versions].reverse()) {
+    const latestFirst = [...state.versions].sort(
+      (a, b) => Number(b.status === 'published') - Number(a.status === 'published') || b.version - a.version,
+    );
+    for (const v of latestFirst) {
       if (!v.metricId || copied.has(v.metricId) || !v.metric) continue;
       copied.add(v.metricId);
       const existing = db.metrics.find((m) => m.id === v.metricId);
       if (!existing) db.metrics.unshift({ ...clone(v.metric), customRule: true });
+      else if (v.metric.standardBinding && v.status === 'published') Object.assign(existing, clone(v.metric));
     }
   }
   function saveRule(record, publish) {
@@ -140,6 +144,13 @@
                 'category',
                 'source',
                 'algorithm',
+                'actualKey',
+                'targetKey',
+                'targetMode',
+                'target',
+                'bands',
+                'standardBinding',
+                'version',
                 'customRule',
               ]
                 .filter((k) => metric[k] !== undefined)

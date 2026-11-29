@@ -35,7 +35,7 @@
     days: '相隔天数',
   };
   const actions = {
-    set: '设为指定系数',
+    set: '直接使用此结果作为绩效系数',
     multiply: '当前系数乘以',
     add: '增加系数',
     subtract: '扣减系数',
@@ -103,7 +103,11 @@
     scope: metricId ? 'metric' : 'total',
     order: 10,
     fields: [],
-    branches: [{ ...branch(), when: { all: [cond()] } }],
+    branches: [
+      metricId
+        ? { ...branch(), label: '直接计算', when: null, action: { type: 'set', value: { field: '' } } }
+        : { ...branch(), when: { all: [cond()] } },
+    ],
     onNoMatch: 'skip',
   });
   const fmerge = (rule) => {
@@ -208,13 +212,13 @@
       choices = set
         ? { value: '多个固定值' }
         : {
-            field: '引用字段',
+            field: '读取业务字段',
             value: '固定值',
             ...(free || ['number', 'date', ''].includes(expected) ? { formula: '计算式' } : {}),
           };
     const mayReuse = !set && (expected === 'number' || free) && window.PerfRuleReuse;
     if (mayReuse) choices.reuse = '复用已发布指标公式';
-    if (!(actual in choices)) choices[actual] = actual === 'field' ? '引用字段' : '计算式';
+    if (!(actual in choices)) choices[actual] = actual === 'field' ? '读取业务字段' : '计算式';
     let control = '';
     if (actual === 'field') {
       const fs1 = fs.filter(
@@ -250,7 +254,11 @@
                 ? i
                   ? '结束日'
                   : '起始日'
-                : '第 ' + (i + 1) + ' 项') +
+                : op === 'div'
+                  ? i
+                    ? '分母'
+                    : '分子'
+                  : '第 ' + (i + 1) + ' 项') +
             '</span>' +
             exprUI(p + '.args.' + i, a, fs, { expected: operandType(op, i) }) +
             (arityMore(op) && x.args.length > 2 ? btn('remove-arg', '移除', p + '|' + i, 'pa-link') : '') +
@@ -412,20 +420,23 @@
     return keys;
   }
   function validateUI(r, fs, draft) {
+    if (draft) return '';
     if (!r.name?.trim()) return '请填写规则名称。';
     if (!/^\d{4}-\d{2}$/.test(r.effectiveFrom || '')) return '请选择生效起始月。';
     if (r.effectiveTo && r.effectiveTo < r.effectiveFrom) return '终止月不能早于起始月。';
-    if (draft) return '';
     const x = r.rule;
     if (!Number.isInteger(x.order) || x.order < 0) return '执行顺序须为非负整数。';
     for (let i = 0; i < x.branches.length; i++) {
       const b = x.branches[i];
-      if (!b.label?.trim()) return '请为第 ' + (i + 1) + ' 个分支命名。';
       if (!b.when && i !== x.branches.length - 1) return '“其余情况”必须放在最后一个分支。';
     }
     for (const k of fieldsUsed(x))
-      if (!fs.some((f) => f.key === k)) return '引用的字段已不存在，请重新选择字段。';
+      if (!fs.some((f) => f.key === k)) return '业务字段已移除，请重新选择取值字段。';
     if (!window.PerfRuleEngine?.validate) return '规则校验暂不可用，请刷新后重试。';
+    for (const [i, b] of x.branches.entries()) {
+      const issue = window.PerfRuleEngine.validate({ ...x, branches: [b] });
+      if (issue) return '第 ' + (i + 1) + ' 项「' + (b.label || '计分方式') + '」' + issue;
+    }
     return window.PerfRuleEngine.validate(x) || '';
   }
   function findVersions(id) {
@@ -439,6 +450,10 @@
   function optionsFor(c, field, previous) {
     const xs = (c.people || []).map((p) => p[field]);
     return uniq(['通用', ...xs, previous]);
+  }
+  function jobsForBusiness(c, biz, previous = []) {
+    if (window.PerfMetricBindings) return window.PerfMetricBindings.jobs(c, biz, previous);
+    return uniq((c.people || []).filter((p) => !biz || biz === '通用' || p.biz === biz).map((p) => p.job));
   }
   function editor(c, arg = {}) {
     if (typeof arg === 'string') arg = { metricId: arg };
@@ -455,11 +470,12 @@
         history.find((v) => (arg.version ? v.version === arg.version : v.status === 'draft')) ||
         history[0];
     const metricId = arg.metricId ?? loaded?.metricId ?? '';
+    const metric = c.db.metrics?.find((m) => m.id === metricId) || loaded?.metric;
     const r = {
       name: arg.name || '',
-      biz: '通用',
-      scope: '通用',
-      jobs: [],
+      biz: metric?.biz || '通用',
+      scope: metric?.scope || '通用',
+      jobs: [...(metric?.jobs || [])],
       effectiveFrom: arg.month || c.month,
       effectiveTo: '',
       ...copy(loaded || {}),
@@ -469,7 +485,22 @@
       r.effectiveFrom = [r.effectiveFrom, arg.month || c.month].filter(Boolean).sort().at(-1);
       if (r.effectiveTo && r.effectiveTo < r.effectiveFrom) r.effectiveTo = '';
     }
-    r.rule = copy(arg.template || r.rule || blank(metricId));
+    const targetKey = metric?.targetMode === 'fixed' ? '' : metric?.targetKey;
+    const canUseBoundRatio =
+      metric?.algorithm === '达成率' &&
+      metric?.actualKey &&
+      (targetKey || (metric.targetMode === 'fixed' && +metric.target > 0));
+    r.rule = copy(
+      arg.template ||
+        r.rule ||
+        (canUseBoundRatio &&
+          window.PerfMetricBindings?.ratio(
+            metric.actualKey,
+            targetKey,
+            metric.targetMode === 'fixed' ? metric.target : undefined,
+          )) ||
+        blank(metricId),
+    );
     r.rule.scope = metricId ? 'metric' : 'total';
     r.rule.fields ||= [];
     r.rule.branches ||= [];
@@ -484,7 +515,7 @@
     const draw = () => {
       if (reusePicker.path && window.PerfRuleReuse)
         reusePicker.options = window.PerfRuleReuse.choices(list(), r);
-      const jobs = uniq([...(c.people || []).map((p) => p.job), ...(r.jobs || [])]),
+      const jobs = jobsForBusiness(c, r.biz, r.jobs),
         fields = fieldsUsed(r.rule);
       const branches = r.rule.branches
         .map((b, i) => {
@@ -498,13 +529,16 @@
             btn('del-branch', '删除', i, 'pa-link', r.rule.branches.length === 1) +
             '</div><div class="re-grid">' +
             label(
-              '分支名称',
+              '名称（选填）',
               inp(p + '.label', b.label, 'text', 'placeholder="例如：新店开业首月" maxlength="100"'),
             ) +
             label(
               '匹配方式',
               sel(
-                { condition: '符合条件时', fallback: '其余情况（最后执行）' },
+                {
+                  condition: '符合条件时',
+                  fallback: r.rule.branches.length === 1 ? '直接计算（无需条件）' : '其余情况（最后执行）',
+                },
                 b.when ? 'condition' : 'fallback',
                 'data-re-match="' + p + '"',
               ),
@@ -512,7 +546,18 @@
             '</div>' +
             (b.when ? conditionUI(p + '.when', b.when, fs) : '') +
             '<div class="re-action">' +
-            label('执行结果', sel(actions, b.action.type, bind(p + '.action.type'))) +
+            (metricId && b.action.type === 'set'
+              ? '<strong>本指标的绩效系数取自</strong>'
+              : label(
+                  '执行结果',
+                  sel(
+                    metricId
+                      ? { [b.action.type]: actions[b.action.type], set: '使用此结果作为本指标系数' }
+                      : actions,
+                    b.action.type,
+                    bind(p + '.action.type'),
+                  ),
+                )) +
             exprUI(p + '.action.value', b.action.value, fs, { expected: 'number' }) +
             '</div></section>'
           );
@@ -546,24 +591,31 @@
         label('执行顺序（小值优先）', inp('rule.order', r.rule.order, 'number', 'min="0" step="1"')) +
         label('生效起始月', inp('effectiveFrom', r.effectiveFrom, 'month')) +
         label('生效终止月（可留空）', inp('effectiveTo', r.effectiveTo, 'month')) +
-        '</div><h3>条件与结果</h3><p class="pa-note">系统按分支顺序判断，只执行第一个命中的结果。公式可以引用业务字段，例如“交付数 ÷ 目标数”，也可以将多个加权项相加。</p>' +
+        '</div><h3>计分规则</h3><p class="pa-note">' +
+        (metricId
+          ? '选择“读取业务字段”，系统会取该考核对象当月的值。选择“计算式”可用实际销量 ÷ 已下发的销量目标计算系数，选择“固定值”则直接使用填写的系数。'
+          : '系统按顺序判断条件，采用首个符合条件的结果。“直接使用此结果作为绩效系数”会替换原系数，“系数保底至”会保留较高值。') +
+        '</p>' +
         branches +
         btn('add-branch', '＋ 添加分支') +
-        '<div class="re-grid">' +
-        label(
-          '所有分支均未命中时',
-          sel(
-            { skip: '跳过，保持当前结果', pending: '待业务确认，不出结果' },
-            r.rule.onNoMatch,
-            bind('rule.onNoMatch'),
-          ),
-        ) +
-        '</div><div class="re-used"><b>已选字段</b> ' +
-        h(
-          [...fields].map((k) => fs.find((f) => f.key === k)?.label || k).join('、') ||
-            '未选用字段；仅含固定值的规则不会读取业务数据。',
-        ) +
-        '</div><p role="alert" class="pa-error"></p><footer class="pa-actions">' +
+        (r.rule.branches.some((b) => b.when === null)
+          ? ''
+          : '<div class="re-grid">' +
+            label(
+              '所有条件都未满足时',
+              sel(
+                { skip: '跳过，保持当前结果', pending: '待业务确认，不出结果' },
+                r.rule.onNoMatch,
+                bind('rule.onNoMatch'),
+              ),
+            ) +
+            '</div>') +
+        (fields.size
+          ? '<div class="re-used"><b>计分时读取</b> ' +
+            h([...fields].map((k) => fs.find((f) => f.key === k)?.label || k).join('、')) +
+            '</div>'
+          : '') +
+        '<p class="pa-note">草稿可随时保存。发布后，生效月份内的方案可使用此版本。</p><p role="alert" class="pa-error"></p><footer class="pa-actions">' +
         btn('cancel', '取消') +
         btn('draft', '保存草稿') +
         btn('publish', '发布版本', '', 'pa-primary') +
@@ -571,9 +623,16 @@
     };
     const update = (el, redraw = false) => {
       const ds = el.dataset;
-      if (ds.reBind)
+      const alert = panel.querySelector('[role="alert"]');
+      if (alert) alert.textContent = '';
+      if (ds.reBind) {
         put(r, ds.reBind, el.type === 'number' ? (el.value === '' ? '' : Number(el.value)) : el.value);
-      else if (ds.reVal)
+        if (ds.reBind === 'biz' && redraw) {
+          const jobs = jobsForBusiness(c, r.biz);
+          r.jobs = (r.jobs || []).filter((j) => jobs.includes(j));
+          draw();
+        } else if (ds.reBind.endsWith('.action.type') && redraw) draw();
+      } else if (ds.reVal)
         get(r, ds.reVal).value =
           ds.reType === 'boolean'
             ? el.value === 'true'
@@ -662,7 +721,7 @@
       } else return;
       if (redraw && !ds.reBind && !ds.reVal && !ds.reList && !('reJob' in ds)) draw();
     };
-    c.modal(metricId ? '指标规则配置' : '全局规则配置', '<div class="re-root"></div>', (d) => {
+    c.modal(metricId ? '指标计分规则' : '全局规则配置', '<div class="re-root"></div>', (d) => {
       panel = d.querySelector('.re-root');
       draw();
       panel.oninput = (ev) => update(ev.target);
@@ -704,7 +763,12 @@
             if (reason) throw Error(reason);
             saving = true;
             b.disabled = true;
-            const saved = await store().saveRule(copy(r), act === 'publish');
+            const record = copy(r);
+            if (act === 'publish')
+              record.rule.branches.forEach((branch, i) => {
+                if (!branch.label?.trim()) branch.label = branch.when ? '条件 ' + (i + 1) : '直接计算';
+              });
+            const saved = await store().saveRule(record, act === 'publish');
             c.close();
             c.refresh();
             c.toast(act === 'publish' ? '规则版本已发布' : '规则草稿已保存');
@@ -922,10 +986,10 @@
   }
   function showVersion(c, r) {
     c.modal(
-      '规则明细 · ' + r.name,
+      '规则明细 · ' + (r.name || '未命名草稿'),
       describe(r, c) +
         (r.rule.fields?.length
-          ? '<h3>引用字段</h3>' +
+          ? '<h3>计算使用的业务字段</h3>' +
             table(
               ['字段', '类型', '来源', '粒度'],
               r.rule.fields.map((f) => [
@@ -948,7 +1012,7 @@
   function history(c, id) {
     const rows = findVersions(id);
     c.modal(
-      '规则历史 · ' + (rows[0]?.name || ''),
+      '规则历史 · ' + (rows[0]?.name || '未命名草稿'),
       table(
         ['版本', '状态', '生效月份', '更新时间', '操作'],
         rows.map((v, i) => [
@@ -1075,7 +1139,7 @@
         table(
           ['规则名称', '作用对象', '组织范围', '生效月份', '执行顺序', '最新版本', '状态', '操作'],
           rows.map((r) => [
-            h(r.name),
+            h(r.name || '未命名草稿'),
             h(r.metricId ? metricName(c, r.metricId) : '全局 · 最终绩效系数'),
             h([r.biz, r.scope, r.jobs?.join('、') || '全部岗位'].filter(Boolean).join(' / ')),
             h(range(r)),

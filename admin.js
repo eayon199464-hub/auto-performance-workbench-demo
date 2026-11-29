@@ -575,6 +575,10 @@
       session.showSalesCatalog = false;
       window.PerfSalesLibrary?.open(ctx);
     }
+    if (!waiting && session.showMetricExample && page === 'library') {
+      session.showMetricExample = false;
+      root.querySelector('[data-m-example]')?.click();
+    }
   }
   function isAdminRoute(raw) {
     const key = raw.split(/[/?]/)[0];
@@ -593,6 +597,8 @@
     }
     session.showSalesCatalog =
       sub === 'library' && new URLSearchParams(raw.split('?')[1] || '').get('source') === 'sales';
+    session.showMetricExample =
+      sub === 'library' && new URLSearchParams(raw.split('?')[1] || '').get('example') === 'sales';
     const linkedMonth = new URLSearchParams(raw.split('?')[1] || '').get('month');
     if (/^\d{4}-(0[1-9]|1[0-2])$/.test(linkedMonth || '')) {
       session.month = linkedMonth;

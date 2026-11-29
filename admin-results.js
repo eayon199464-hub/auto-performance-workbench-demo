@@ -39,7 +39,7 @@
           r = store[key] = { state: '待月结', manual: {}, values: {}, changes: [], appeals: [], log: [] };
           if (pl.demo && pl.releasedAt === '演示初始下发') {
             for (const m of pl.metrics)
-              if (m.category === base && m.demo) {
+              if (m.category === base && m.demo && !m.actualKey && !usesRule(m)) {
                 const n = Number(p.id.slice(1));
                 if (n % 13 !== 0)
                   r.values[m.id] =
@@ -89,6 +89,14 @@
   }
   const copy = (v) => JSON.parse(JSON.stringify(v));
   const usesRule = (m) => m.category === base && !!(m.customRule || m.ruleRecord);
+  function ratioInputs(rule) {
+    if (rule.branches.length !== 1) return null;
+    const { action } = rule.branches[0];
+    if (action.type !== 'set' || action.value?.op !== 'div') return null;
+    const [actual, target] = action.value.args;
+    if (!actual?.field || (!target?.field && !finite(target?.value))) return null;
+    return { actual: actual.field, target: target.field, fixed: target.value };
+  }
   function calc(x) {
     return (x.r && locked(x) && x.r.calculationSnapshot) || compute(x, !!x.r && locked(x));
   }
@@ -105,7 +113,10 @@
       rules = [];
     if (!historical && store && ((store.ready && !store.ready()) || store.error?.()))
       reason = '规则服务尚未就绪，本期结果待核对';
-    const values = (!historical && store?.values(period, x.p)) || {};
+    const values = historical
+      ? {}
+      : (window.PerfMetricBindings?.values(period, x.p) ?? store?.values(period, x.p) ?? {});
+    const fields = store?.fields?.() || [];
     const evaluate = (rec, state, subject) => {
       const out = window.PerfRuleEngine?.evaluate(rec.rule, values, state) || {
         status: 'error',
@@ -132,7 +143,9 @@
       let score = null,
         part = null,
         msg = '',
-        input = null;
+        input = null,
+        target = null,
+        targetKind = '';
       try {
         if (m.category === base || m.category === behavior) {
           if (!finite(m.weight) || +m.weight <= 0) throw Error('权重异常');
@@ -142,18 +155,49 @@
             if (!rec?.rule || historical)
               throw Error(historical ? '历史自定义结果缺少计算快照' : '无已发布的适用指标规则');
             const out = evaluate(rec, { coefficient: null, amount: 0 }, m.name);
+            const ratio = ratioInputs(rec.rule);
+            if (ratio) {
+              input = values[ratio.actual] ?? null;
+              target = ratio.target ? (values[ratio.target] ?? null) : ratio.fixed;
+              targetKind = ratio.target ? 'field' : 'fixed';
+              if (!finite(input) || !finite(target)) {
+                const missing = [
+                  [ratio.actual, input],
+                  [ratio.target, target],
+                ]
+                  .filter(([key, value]) => key && !finite(value))
+                  .map(([key]) => rec.rule.fields.find((f) => f.key === key)?.label || key);
+                if (missing.length && out.status === 'missing')
+                  throw Error('等待大数据回传：' + missing.join('、'));
+              }
+              if (target !== null && Number(target) === 0) throw Error('目标值为 0，无法计算达成率');
+            }
             if (out.status !== 'applied' || !finite(out.coefficient))
               throw Error(out.reason || '指标规则未产生系数');
             score = out.coefficient;
-            input = score;
             amount += out.amount || 0;
           } else if (m.category === base) {
-            input = v;
-            if (!finite(v)) throw Error('待大数据提供业务值');
-            if (m.algorithm === '达成率' && !(+m.target > 0)) throw Error('目标值无效');
+            input = m.actualKey ? (values[m.actualKey] ?? null) : v;
+            const bindings = [m.actualKey];
+            if (m.algorithm === '达成率') {
+              targetKind = m.targetMode === 'field' ? 'field' : 'fixed';
+              target = targetKind === 'field' ? (values[m.targetKey] ?? null) : m.target;
+              if (targetKind === 'field') bindings.push(m.targetKey);
+            }
+            const usedFields = bindings.filter(Boolean).map((key) => ({
+              field: fields.find((f) => f.key === key) || { key, label: key, type: 'number' },
+              value: values[key] ?? null,
+            }));
+            if (usedFields.length) rules.push({ subject: m.name, evidenceOnly: true, fields: usedFields });
+            const missing = usedFields.filter((f) => f.value === null);
+            if (missing.length)
+              throw Error('等待大数据回传：' + missing.map((f) => f.field.label).join('、'));
+            if (!finite(input)) throw Error('等待大数据回传实际值');
+            if (m.algorithm === '达成率' && !(+target > 0))
+              throw Error(target !== null && +target === 0 ? '目标值为 0，无法计算达成率' : '目标值无效');
             if (!['达成率', '分段累进', '全量阶梯', '区间取值'].includes(m.algorithm))
               throw Error('计分口径待配置');
-            score = window.PFCalc.scoreFromActual(m, +v) / 100;
+            score = window.PFCalc.scoreFromActual({ ...m, target }, +input) / 100;
           } else {
             input = t?.score;
             if (!t || !finite(t.score)) throw Error('待确认评价');
@@ -186,7 +230,7 @@
         msg = err.message;
         reason ||= msg;
       }
-      return { m, input, score, part, msg, t };
+      return { m, input, target, targetKind, score, part, msg, t };
     });
     if (Math.abs(weight - 100) > 0.000001) reason ||= '总权重非 100%';
     if (minimum != null && debit > 0) reason ||= '保护与扣罚同时触发，执行顺序待确认';
@@ -410,6 +454,8 @@
     const permitted = () =>
       canFix(c) &&
       m.category === base &&
+      !m.actualKey &&
+      !usesRule(m) &&
       x.r.state !== '已归档' &&
       active(c, 'correction') &&
       !x.r.changes.some((z) => z.metric === m.id && ['待VHOME回执', '待大数据回传'].includes(z.state));
@@ -458,7 +504,7 @@
               '外部审批结果',
               '<select required name="result"><option value="">请选择回执结果</option><option>通过</option><option>驳回</option></select>',
             )
-          : field('回传业务值', `<input type="number" step="any" required name="actual">`)) +
+          : field('模拟回传值', `<output>${fmt(z.value)}</output>`)) +
         field(
           initial ? '外部审批回执编号' : '大数据回传批次号',
           '<input required name="trace" maxlength="100">',
@@ -471,9 +517,9 @@
           z.receipt = f.trace.trim();
           z.state = f.result === '通过' ? '待大数据回传' : 'VHOME已驳回';
         } else {
-          if (z.state !== '待大数据回传' || !z.receipt || !finite(f.actual) || +f.actual !== z.value)
+          if (z.state !== '待大数据回传' || !z.receipt || !finite(z.value))
             return '回传值须与已批准的更正值一致';
-          x.r.values[z.metric] = +f.actual;
+          x.r.values[z.metric] = z.value;
           z.batch = f.trace.trim();
           z.state = '已同步';
           x.r.state = '待月结';
@@ -613,46 +659,59 @@
         '权重',
         '计分口径',
         '实际值 / 确认',
+        '目标值',
+        '指标系数',
         '加权系数',
         '状态',
         '确认依据',
         ...(withFix ? ['操作'] : []),
       ],
-      calc(x).ds.map(({ m, input, part, msg }, i) => [
+      calc(x).ds.map(({ m, input, target, targetKind, score, part, msg }, i) => [
         e(m.name),
         e(m.category),
         [base, behavior].includes(m.category) ? fmt(m.weight) + '%' : '—',
         e(
           m.category === base
-            ? usesRule(m)
-              ? '自定义指标规则'
-              : m.algorithm === '达成率'
-                ? '达成率 · 目标 ' + fmt(m.target)
-                : m.algorithm + ' · ' + (m.bands || '')
+            ? targetKind
+              ? '达成率 · ' + (targetKind === 'fixed' ? '固定目标' : '大数据目标')
+              : usesRule(m)
+                ? '自定义指标规则'
+                : m.algorithm === '达成率'
+                  ? '达成率 · 目标 ' + fmt(m.target)
+                  : m.algorithm + ' · ' + (m.bands || '')
             : m.category === behavior
               ? `人工评分 · 满分 ${fmt(m.manualScore?.max)}`
               : m.condition,
         ),
-        e(input ?? '—'),
+        e(
+          m.category === base && usesRule(m) && !targetKind
+            ? m.ruleRecord?.rule.fields.length
+              ? '见取值明细'
+              : '—'
+            : (input ?? (m.category === base ? '待回传' : '—')),
+        ),
+        e(targetKind ? (target ?? '待回传') : !usesRule(m) && m.algorithm === '达成率' ? fmt(m.target) : '—'),
+        fmt(score),
         fmt(part),
         e(msg),
         e(x.r.manual[m.id] ? [x.r.manual[m.id].why, x.r.manual[m.id].by].filter(Boolean).join(' · ') : '—'),
         ...(withFix
           ? [
-              m.category === base && !usesRule(m) && canFix(c) && x.r.state !== '已归档'
-                ? !finite(x.r.values[m.id])
-                  ? c.role === '后台HRBP'
-                    ? btn('first', i, '首次取数', !active(c, 'data'))
-                    : '—'
-                  : btn(
-                      'req',
-                      i,
-                      '登记 VHOME 更正',
-                      !active(c, 'correction') ||
-                        x.r.changes.some(
-                          (z) => z.metric === m.id && ['待VHOME回执', '待大数据回传'].includes(z.state),
-                        ),
-                    )
+              m.category === base &&
+              !m.actualKey &&
+              !usesRule(m) &&
+              canFix(c) &&
+              finite(input) &&
+              x.r.state !== '已归档'
+                ? btn(
+                    'req',
+                    i,
+                    '登记 VHOME 更正',
+                    !active(c, 'correction') ||
+                      x.r.changes.some(
+                        (z) => z.metric === m.id && ['待VHOME回执', '待大数据回传'].includes(z.state),
+                      ),
+                  )
                 : '—',
             ]
           : []),
@@ -661,6 +720,7 @@
   }
   function ruleDetail(c, x, a, mode) {
     if (!a.rules?.length) return '';
+    const executed = a.rules.filter((r) => !r.evidenceOnly);
     const labels = {
       pendingApproval: '待确认扣罚',
       declined: '已确认不适用',
@@ -673,29 +733,30 @@
       error: '计算异常',
     };
     return (
-      '<h3>规则执行明细</h3>' +
-      table(
-        ['作用对象', '规则 / 版本', '顺序', '结果', '命中分支 / 依据', '执行前 → 后（系数）'],
-        a.rules.map((r) => [
-          e(r.subject),
-          e(`${r.name} · V${r.version}`),
-          e(r.order),
-          e(labels[r.status] || r.status),
-          e(
-            [
-              r.branch,
-              r.reason,
-              ...(r.trace || [])
-                .filter((t) => typeof t.matched === 'boolean')
-                .map((t) => `${t.label}：${t.matched ? '满足' : '不满足'}`),
-            ]
-              .filter(Boolean)
-              .join('；'),
-          ),
-          e(fmt(r.before?.coefficient) + ' → ' + fmt(r.after?.coefficient)),
-        ]),
-      ) +
-      (window.PerfRuleFactsUI?.panel(c, x, mode, a.rules) || '')
+      (executed.length
+        ? '<h3>规则执行明细</h3>' +
+          table(
+            ['作用对象', '规则 / 版本', '顺序', '结果', '命中分支 / 依据', '执行前 → 后（系数）'],
+            executed.map((r) => [
+              e(r.subject),
+              e(`${r.name} · V${r.version}`),
+              e(r.order),
+              e(labels[r.status] || r.status),
+              e(
+                [
+                  r.branch,
+                  r.reason,
+                  ...(r.trace || [])
+                    .filter((t) => typeof t.matched === 'boolean')
+                    .map((t) => `${t.label}：${t.matched ? '满足' : '不满足'}`),
+                ]
+                  .filter(Boolean)
+                  .join('；'),
+              ),
+              e(fmt(r.before?.coefficient) + ' → ' + fmt(r.after?.coefficient)),
+            ]),
+          )
+        : '') + (window.PerfRuleFactsUI?.panel(c, x, mode, a.rules) || '')
     );
   }
   function detail(c, id, mode) {
@@ -781,7 +842,6 @@
           .querySelectorAll('[data-pr-' + act + ']')
           .forEach((el) => (el.onclick = () => fn(el.getAttribute('data-pr-' + act))));
       window.PerfRuleFactsUI?.bind(c, d, x, mode, a.rules || [], () => detail(c, id, mode));
-      bind('first', (i) => initial(c, id, +i));
       bind('req', (i) => request(c, id, +i));
       bind('receipt', (i) => receipt(c, id, +i));
       bind('step', (k) => stageAction(c, x, k));
@@ -799,7 +859,7 @@
     const raw = records(c).map((x) => ({ ...x, status: x.pl ? calc(x).reason || '已取数' : '未下发方案' })),
       f = filtered(c, 'tracking', raw, [['status', '办理状态', (x) => x.status]]);
     bindDetails(c, 'tracking');
-    const hs = ['员工', '业务线', '区域 / 门店', '岗位', '已取数 / 基础项', '当前状态'],
+    const hs = ['员工', '业务线', '区域 / 门店', '岗位', '已计分 / 基础项', '当前状态'],
       rows = f.data.map((x) => {
         const a = calc(x);
         return [
@@ -808,7 +868,7 @@
           x.p.store || x.p.org,
           x.p.job,
           x.pl
-            ? a.ds.filter((d) => d.m.category === base && finite(d.input)).length +
+            ? a.ds.filter((d) => d.m.category === base && finite(d.score)).length +
               ' / ' +
               a.ds.filter((d) => d.m.category === base).length
             : '—',
@@ -896,32 +956,6 @@
           ),
         exports(c, '综合评价与扣罚', hs, data),
       )
-    );
-  }
-  function initial(c, id, i) {
-    const q = lookup(c, id, i);
-    if (!q?.m) return;
-    const { x, m } = q;
-    const permitted = () =>
-      c.role === '后台HRBP' &&
-      m.category === base &&
-      !usesRule(m) &&
-      !finite(x.r.values[m.id]) &&
-      !locked(x) &&
-      active(c, 'data');
-    if (!permitted()) return;
-    form(
-      c,
-      '模拟首次接收大数据业务值',
-      note(`${x.p.name} · ${m.name}。仅演示首次入库，已有值须经 VHOME 更正。`) +
-        field('业务值', '<input type="number" step="any" required name="v">') +
-        field('来源批次号', '<input required name="batch" maxlength="100">'),
-      '接收业务值',
-      (f) => {
-        if (!permitted() || !finite(f.v) || !f.batch.trim()) return '请核对数据、批次及取数时间';
-        x.r.values[m.id] = +f.v;
-        save(c, x, '首次接收大数据业务值：' + m.name + ' = ' + f.v + '，批次 ' + f.batch.trim());
-      },
     );
   }
   function results(c) {

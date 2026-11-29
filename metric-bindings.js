@@ -1,0 +1,175 @@
+/* Field bindings used by both the performance page and the local calculation service. */
+(function (root, create) {
+  const api = create(root);
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.PerfMetricBindings = api;
+})(globalThis, function (root) {
+  'use strict';
+  const examplePeriod = '2026-11';
+  const examplePerson = { id: 'E011', job: '产品专家', biz: '销售', scope: '一线（1+N）' };
+  const salesKeys = ['demoSalesActual', 'demoSalesTarget'];
+  const sourceFields = [
+    ['销售', ...salesKeys, '当月实际销量', '当月销量目标'],
+    ['交付', 'demoDeliveryActual', 'demoDeliveryTarget', '当月实际交付量', '当月交付目标'],
+    ['售后', 'demoServiceActual', 'demoServiceTarget', '当月已完成工单数', '当月工单目标'],
+    ['市场', 'demoMarketActual', 'demoMarketTarget', '当月活动有效线索数', '当月活动线索目标'],
+    ['新媒体', 'demoMediaActual', 'demoMediaTarget', '当月内容有效线索数', '当月内容线索目标'],
+  ].flatMap(([biz, actual, target, actualLabel, targetLabel]) =>
+    [
+      [actual, actualLabel, '大数据 · 业务实绩'],
+      [target, targetLabel, '大数据 · 目标管理'],
+    ].map(([key, label, source]) => ({
+      key,
+      label,
+      type: 'number',
+      grain: '人员',
+      source,
+      biz,
+      demo: true,
+      availability: biz === '销售' ? '有示例回传' : '待接入',
+    })),
+  );
+  function demoValues(period, person) {
+    if (period !== examplePeriod || person?.id !== examplePerson.id || person.biz !== '销售') return {};
+    return { demoSalesActual: 120, demoSalesTarget: 100 };
+  }
+  function jobs(c, biz, extra = []) {
+    const byJob = new Map();
+    function add(job, line) {
+      if (!job || !line || line === '通用') return;
+      if (!byJob.has(job)) byJob.set(job, new Set());
+      byJob.get(job).add(line);
+    }
+    for (const p of c.people || []) add(p.job, p.biz);
+    for (const p of root.PFFrontline || []) add(p.job, p.biz);
+    for (const entry of root.SalesRuleCatalog?.entries || [])
+      for (const job of entry.jobs) add(job, entry.biz);
+    // Older saved indicators can refer to jobs that have since left the roster.
+    const known = new Set(byJob.keys());
+    for (const m of c.db?.metrics || [])
+      for (const job of m.jobs || []) {
+        if (!known.has(job)) add(job, m.biz || m.business);
+      }
+    const all = !biz || biz === '通用';
+    const options = [...byJob].filter(([, lines]) => all || lines.has(biz)).map(([job]) => job);
+    return [...new Set(all ? [...options, ...extra] : options)];
+  }
+  const store = () => root.PerfRuleStore;
+  function numberFields(c, biz) {
+    const sales = new Set((root.SalesRuleCatalog?.fields || []).map((f) => f.key));
+    return (store()?.fields() || sourceFields).filter((f) => {
+      const line = f.biz || (sales.has(f.key) ? '销售' : '通用');
+      return f.type === 'number' && (!biz || biz === '通用' || line === '通用' || line === biz);
+    });
+  }
+  function values(period, person) {
+    return store()?.values(period, person) || demoValues(period, person);
+  }
+  function preview(c, key, person) {
+    const field = (store()?.fields() || sourceFields).find((f) => f.key === key);
+    const roster = (c.visiblePeople || c.people || []).filter(
+      (p) => !field?.biz || field.biz === '通用' || p.biz === field.biz,
+    );
+    const readings = () => roster.find((p) => values(c.month, p)[key] != null);
+    const p = person || (field && readings()) || roster[0];
+    const value = field && p ? values(c.month, p)[key] : null;
+    const subject = field && p ? store()?.subject(field, p) || p.id : '';
+    return {
+      value: value ?? null,
+      subject,
+      period: c.month,
+      source: field?.source || '',
+      demo: Boolean(field?.demo),
+    };
+  }
+  function ratio(actualKey, targetKey, fixedTarget) {
+    const keys = [...new Set([actualKey, targetKey].filter(Boolean))];
+    const fields = store()?.fields() || sourceFields;
+    return {
+      version: 1,
+      scope: 'metric',
+      order: 10,
+      fields: keys.map((key) => fields.find((f) => f.key === key)).filter(Boolean),
+      branches: [
+        {
+          id: 'attainment',
+          label: '按当期达成率计分',
+          when: null,
+          action: {
+            type: 'set',
+            value: {
+              op: 'div',
+              args: [{ field: actualKey }, targetKey ? { field: targetKey } : { value: Number(fixedTarget) }],
+            },
+          },
+        },
+      ],
+      onNoMatch: 'pending',
+    };
+  }
+  function exampleMetric() {
+    return {
+      name: '销量目标达成',
+      category: '基础绩效',
+      biz: '销售',
+      scope: '一线（1+N）',
+      jobs: ['产品专家'],
+      definition: '按产品专家当月实际销量与已下发的个人月度销量目标计算达成率。',
+      algorithm: '达成率',
+      actualKey: salesKeys[0],
+      source: sourceFields[0].label,
+      targetKey: salesKeys[1],
+      targetMode: 'field',
+      standardBinding: true,
+    };
+  }
+  function example(c, useExample) {
+    const metric = exampleMetric();
+    const inputs = values(examplePeriod, examplePerson);
+    const result = root.PerfRuleEngine.evaluate(ratio(...salesKeys), inputs);
+    const number = (key) => (inputs[key] == null ? '尚未回传' : c.esc(inputs[key]) + ' 台');
+    const coefficient = result.status === 'applied' ? result.coefficient.toFixed(2) : c.esc(result.reason);
+    const rows = sourceFields
+      .slice(0, 2)
+      .map(
+        (f) =>
+          '<tr><th scope="row">' +
+          c.esc(f.label) +
+          '</th><td>' +
+          c.esc(f.source) +
+          '</td><td>' +
+          number(f.key) +
+          '</td></tr>',
+      )
+      .join('');
+    c.modal(
+      '销量目标达成 · 已配置示例',
+      '<h3>销售 · 产品专家</h3><p>' +
+        c.esc(metric.definition) +
+        '</p>' +
+        '<p class="pa-note">示例回传记录 · 2026 年 11 月 · 产品专家 E011</p>' +
+        '<table class="pa-table"><thead><tr><th>计分字段</th><th>取值来源</th><th>当月回传值</th></tr></thead><tbody>' +
+        rows +
+        '</tbody></table>' +
+        '<h3>指标系数</h3><p>当月实际销量 ÷ 当月销量目标</p><p><strong>' +
+        number(salesKeys[0]) +
+        ' ÷ ' +
+        number(salesKeys[1]) +
+        ' = ' +
+        coefficient +
+        '</strong></p>' +
+        '<p class="pa-note">目标管理中已下发的目标随业务值同步。岗位方案按此指标系数和分配的权重计分。</p>' +
+        '<footer class="pa-actions"><button type="button" data-close-example>关闭</button>' +
+        (typeof useExample === 'function' && c.role === '后台HRBP' && c.isOpen('config')
+          ? '<button type="button" class="pa-primary" data-use-example>使用此示例新建指标</button>'
+          : '') +
+        '</footer>',
+      (d) => {
+        d.querySelector('[data-close-example]').onclick = c.close;
+        const use = d.querySelector('[data-use-example]');
+        if (use) use.onclick = useExample;
+      },
+    );
+  }
+  return { sourceFields, demoValues, jobs, numberFields, preview, values, ratio, exampleMetric, example };
+});

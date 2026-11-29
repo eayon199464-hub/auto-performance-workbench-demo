@@ -81,6 +81,7 @@
       '表达式必须且只能选择一种取值方式。',
     );
     if (own(expr, 'field')) {
+      check(text(expr.field), '请选择要读取的业务字段。');
       check(fields.has(expr.field), '未定义字段：' + expr.field);
       return fields.get(expr.field).type;
     }
@@ -174,7 +175,10 @@
         if (b.when === null) check(i === rule.branches.length - 1, '其他情况（兜底）必须放在最后一个分支。');
         else conditionType(b.when, fields);
         check(object(b.action) && actions.includes(b.action.type), '请选择有效的执行动作。');
-        check(expressionType(b.action.value, fields) === 'number', '执行动作需要数值结果。');
+        check(
+          expressionType(b.action.value, fields) === 'number',
+          '请选择数值字段、填写固定数值或补全计算式。',
+        );
         if (b.action.type === 'amount' && own(b.action.value, 'value'))
           check(b.action.value.value >= 0, '扣罚金额不能为负数。');
       }

@@ -89,11 +89,57 @@
   // distributed plan always uses its own immutable copy of ruleRecord.
   function resolveMetric(m, month, person) {
     const record = window.PerfRuleStore?.metricVersion?.(m.id, month, person);
-    if (record) return { ...m, algorithm: customAlgorithm, customRule: true, ruleRecord: clone(record) };
+    if (record)
+      return {
+        ...m,
+        ...(m.standardBinding && simpleRatio(record) ? ratioSettings(record) : {}),
+        algorithm: m.standardBinding && simpleRatio(record) ? A[0] : customAlgorithm,
+        customRule: true,
+        ruleRecord: clone(record),
+      };
     // A legacy metric retains its original method outside the custom version's
     // period and job scope. New custom metrics have no implicit calculation.
-    const legacy = m.category === C[0] && A.includes(m.algorithm) && Boolean(m.source);
+    const legacy = !m.standardBinding && m.category === C[0] && A.includes(m.algorithm) && Boolean(m.source);
     return { ...m, customRule: m.customRule && !legacy, ruleRecord: null };
+  }
+  function simpleRatio(record) {
+    const branches = record?.rule?.branches;
+    const first = branches?.[0];
+    return (
+      branches?.length === 1 &&
+      first.when == null &&
+      first.action.type === 'set' &&
+      first.action.value.op === 'div' &&
+      first.action.value.args?.length === 2 &&
+      first.action.value.args[0]?.field &&
+      (first.action.value.args[1]?.field || num(first.action.value.args[1]?.value))
+    );
+  }
+  function metricRuleLabel(m) {
+    const record = m.ruleRecord;
+    if (!record) return '';
+    if (!simpleRatio(record)) return record.name + ' · V' + record.version;
+    const [actual, target] = record.rule.branches[0].action.value.args;
+    const label = (k) => record.rule.fields.find((f) => f.key === k)?.label || k;
+    return (
+      label(actual.field) +
+      ' ÷ ' +
+      (target.field ? label(target.field) : target.value) +
+      ' · V' +
+      record.version
+    );
+  }
+  function ratioSettings(record) {
+    const [actual, target] = record.rule.branches[0].action.value.args;
+    return {
+      actualKey: actual.field,
+      targetKey: target.field || '',
+      targetMode: target.field ? 'field' : 'fixed',
+      target: target.field ? '' : target.value,
+      biz: record.biz,
+      scope: record.scope,
+      jobs: record.jobs || [],
+    };
   }
   function versionOfMetric(m) {
     const versions = window.PerfRuleStore?.versions?.() || [];
@@ -102,7 +148,10 @@
   function openCustom(c, m, template) {
     if (!allowed(c, 'config') || !window.PerfRuleEditor || !window.PerfRuleStore) return;
     const previous = versionOfMetric(m);
+    if (!previous && !template && m.actualKey && m.algorithm === A[0])
+      template = window.PerfMetricBindings.ratio(m.actualKey, m.targetKey || '', m.target);
     window.PerfRuleStore.registerMetric({
+      ...m,
       id: m.id,
       name: m.name,
       definition: m.definition,
@@ -134,6 +183,41 @@
           },
     );
   }
+  function jobChoices(c, biz, selected, originalBiz, originalJobs) {
+    const extra = biz === originalBiz || biz === un ? originalJobs : [];
+    return window.PerfMetricBindings.jobs(c, biz, extra)
+      .map(
+        (job) =>
+          '<label style="display:block;padding:3px"><input type="checkbox" name="jobs" value="' +
+          e(job) +
+          '" ' +
+          (selected.includes(job) ? 'checked' : '') +
+          '>' +
+          e(job) +
+          '</label>',
+      )
+      .join('');
+  }
+  function jobsPicker() {
+    return '<div><span>适用岗位</span><details style="margin-top:4px"><summary style="border:1px solid #cbd5e2;border-radius:4px;padding:7px 10px;cursor:pointer" data-jobsum></summary><div data-joblist style="max-height:155px;overflow:auto;padding:5px"></div></details></div>';
+  }
+  function linkJobs(c, form, originalBiz, originalJobs = []) {
+    const list = form.querySelector('[data-joblist]');
+    const selected = () => [...list.querySelectorAll('input:checked')].map((el) => el.value);
+    const summary = () => {
+      const biz = form.elements.biz.value;
+      form.querySelector('[data-jobsum]').textContent =
+        selected().join('、') || (biz === un ? '全部岗位' : biz + '全部岗位');
+    };
+    function draw(values) {
+      list.innerHTML = jobChoices(c, form.elements.biz.value, values, originalBiz, originalJobs);
+      summary();
+    }
+    draw(originalJobs);
+    form.elements.biz.addEventListener('change', () => draw(selected()));
+    list.addEventListener('change', summary);
+    return selected;
+  }
   function newCustom(c, entry) {
     if (!allowed(c, 'config')) return;
     const catalogKey = entry ? 'sales-' + entry.id : '';
@@ -143,11 +227,6 @@
       openCustom(c, existing, entry?.rule);
       return;
     }
-    const jobs = unique([
-      ...(entry?.jobs || []),
-      ...c.people.map((p) => p.job),
-      ...c.db.metrics.flatMap((m) => m.jobs || []),
-    ]);
     c.modal(
       entry ? '从销售资料建立指标' : '新增自定义指标',
       '<form>' +
@@ -163,24 +242,12 @@
         ) +
         field('适用层级', sel('scope', unique([un, ...c.people.map((p) => p.scope)]), un)) +
         '</div>' +
-        '<fieldset><legend>适用岗位（不选适用全部）</legend>' +
-        jobs
-          .map(
-            (j) =>
-              '<label style="display:inline-block;margin:4px 12px 4px 0"><input type="checkbox" name="jobs" value="' +
-              e(j) +
-              '" ' +
-              (entry?.jobs?.includes(j) ? 'checked' : '') +
-              '>' +
-              e(j) +
-              '</label>',
-          )
-          .join('') +
-        '</fieldset>' +
-        footer('下一步：配置规则') +
+        jobsPicker() +
+        footer('下一步：设置计算方法') +
         '</form>',
       (d) => {
         const f = d.querySelector('form');
+        linkJobs(c, f, entry?.biz || un, entry?.jobs || []);
         f.querySelector('[data-cancel]').onclick = c.close;
         f.onsubmit = (ev) => {
           ev.preventDefault();
@@ -433,6 +500,13 @@
       s.page = 1;
       c.refresh();
     });
+    if (key === 'library') {
+      c.on('[data-filter-form] [name=biz]', 'change', (_, el) => {
+        const jobs = el.form.elements.job;
+        const choices = window.PerfMetricBindings.jobs(c, el.value);
+        jobs.innerHTML = opt(choices, jobs.value, '全部');
+      });
+    }
     c.on('[data-reset]', 'click', () => {
       s.filters = {};
       s.page = 1;
@@ -456,47 +530,152 @@
       ),
     );
   }
-  function editMetric(c, orig) {
+  function editMetric(c, orig, preset) {
     if (!allowed(c, 'config')) return;
-    const origin = orig || {},
-      x = clone(origin),
-      jobs = unique([...c.people.map((p) => p.job), ...c.db.metrics.flatMap((m) => m.jobs || [])]),
-      bizes = unique([un, ...c.people.map((x) => x.biz), x.biz]),
-      scopes = unique([un, ...c.people.map((x) => x.scope), x.scope]);
+    const saved = orig?.standardBinding && versionOfMetric(orig);
+    const x = {
+        ...clone(orig || preset || {}),
+        ...(saved && simpleRatio(saved) ? ratioSettings(saved) : {}),
+      },
+      binding = window.PerfMetricBindings,
+      standard = Boolean(orig?.standardBinding && versionOfMetric(orig)),
+      legacySource = orig && !x.actualKey && x.source && x.category === C[0] ? x.source : '',
+      bizes = unique([un, ...c.people.map((p) => p.biz), ...c.db.metrics.map((m) => m.biz), x.biz]),
+      scopes = unique([un, ...c.people.map((p) => p.scope), x.scope]);
     const oldUsage =
       orig && c.db.plans.some((p) => p.status === '已下发' && p.metrics.some((m) => m.id === orig.id));
     const score = x.manualScore || {};
     c.modal(
       orig ? '编辑指标' : '新增指标',
-      `<form><div class="pa-form-grid">${field('指标名称', input('name', x.name, 'required maxlength="100" autofocus'))}${field('指标分类', sel('category', C, x.category || C[0]))}${field('业务线', sel('biz', bizes, x.biz || un))}${field('适用层级', sel('scope', scopes, x.scope || un))}<div><span>适用岗位</span><details style="margin-top:4px"><summary style="border:1px solid #cbd5e2;border-radius:4px;padding:7px 10px;cursor:pointer" data-jobsum>${e(x.jobs?.join('、') || '全部岗位')}</summary><div style="max-height:155px;overflow:auto;padding:5px">${jobs.map((j) => `<label style="display:block;padding:3px"><input type="checkbox" name="jobs" value="${e(j)}" ${(x.jobs || []).includes(j) ? 'checked' : ''}>${e(j)}</label>`).join('')}</div></details></div></div>${field('指标定义', `<textarea required name="definition" maxlength="2000">${e(x.definition)}</textarea>`)}<fieldset data-kind="base"><legend>基础绩效计分</legend><div class="pa-form-grid">${field('大数据业务值（字段名称）', input('source', x.source))}${field('计分方式', sel('algorithm', A, x.algorithm || A[0]))}<label data-target>目标值${input('target', x.target ?? 100, 'type="number" step="any"')}</label></div><label data-bands>分档口径（下限:上限:分值；多档用分号分隔）${input('bands', x.bands, 'placeholder="0:80:60;80:100:85;100:*:110"')}</label></fieldset><fieldset data-kind="score"><legend>人工评分标准</legend><div class="pa-form-grid">${field('最低分', input('min', score.min ?? 0, 'type="number" min="0" step="any"'))}${field('最高分', input('max', score.max ?? 100, 'type="number" min="0" step="any"'))}${field('基准分（选填）', input('base', score.base, 'type="number" step="any"'))}</div>${field('评分标准', `<textarea name="criteria" placeholder="填写评分档次、对应分值和判断依据">${e(score.criteria)}</textarea>`)}</fieldset><fieldset data-kind="adjust"><legend>适用规则</legend>${field('触发条件', input('condition', x.condition))}<div class="pa-form-grid"><label><span data-adjustlabel></span>${input('adjustValue', x.adjustValue, 'type="number" min="0" step="any"')}</label><label data-unit>扣罚单位${sel('unit', ['系数', '元'], x.unit || '系数')}</label></div></fieldset>${oldUsage ? '<p class="pa-note">已下发方案保留原评分口径。此次修改保存为新版本，供后续方案选用。</p>' : ''}${footer('保存指标')}</form>`,
+      `<form><div class="pa-form-grid">${field('指标名称', input('name', x.name, 'required maxlength="100" autofocus'))}${field('指标分类', sel('category', C, x.category || C[0]))}${field('业务线', sel('biz', bizes, x.biz || un))}${field('适用层级', sel('scope', scopes, x.scope || un))}${jobsPicker()}</div>${field('指标定义', `<textarea required name="definition" maxlength="2000">${e(x.definition)}</textarea>`)}<fieldset data-kind="base"><legend>基础绩效计分</legend><div class="pa-form-grid">${field('计分方式', sel('algorithm', A, A.includes(x.algorithm) ? x.algorithm : A[0]))}
+      ${field('实际值字段', '<select name="actualKey"></select>')}
+      <label data-target-mode>目标来源${sel('targetMode', ['读取已有目标', '使用固定目标'], x.targetMode === 'fixed' || (orig && !x.targetKey && num(x.target)) ? '使用固定目标' : '读取已有目标')}</label>
+      <label data-target-field>目标值字段<select name="targetKey"></select></label>
+      <label data-target>固定目标值${input('target', x.target ?? '', 'type="number" step="any"')}</label>
+      </div><p data-readout class="pa-note" aria-live="polite"></p>
+      <label data-bands>分档口径（下限:上限:分值；多档用分号分隔）${input('bands', x.bands, 'placeholder="0:80:60;80:100:85;100:*:110"')}</label></fieldset><fieldset data-kind="score"><legend>人工评分标准</legend><div class="pa-form-grid">${field('最低分', input('min', score.min ?? 0, 'type="number" min="0" step="any"'))}${field('最高分', input('max', score.max ?? 100, 'type="number" min="0" step="any"'))}${field('基准分（选填）', input('base', score.base, 'type="number" step="any"'))}</div>${field('评分标准', `<textarea name="criteria" placeholder="填写评分档次、对应分值和判断依据">${e(score.criteria)}</textarea>`)}</fieldset><fieldset data-kind="adjust"><legend>适用规则</legend>${field('触发条件', input('condition', x.condition))}<div class="pa-form-grid"><label><span data-adjustlabel></span>${input('adjustValue', x.adjustValue, 'type="number" min="0" step="any"')}</label><label data-unit>扣罚单位${sel('unit', ['系数', '元'], x.unit || '系数')}</label></div></fieldset>${oldUsage ? '<p class="pa-note">已下发方案保留原评分口径。此次修改保存为新版本，供后续方案选用。</p>' : ''}${footer('保存指标')}</form>`,
       (d) => {
         const f = d.querySelector('form'),
           n = f.elements,
           q = (k) => f.querySelector(k),
-          jobsVal = () => [...f.querySelectorAll('[name=jobs]:checked')].map((el) => el.value),
-          toggle = () => {
-            const cat = n.category.value;
-            q('[data-kind=base]').hidden = cat !== C[0];
-            q('[data-kind=score]').hidden = cat !== C[3];
-            q('[data-kind=adjust]').hidden = ![C[1], C[2]].includes(cat);
-            q('[data-adjustlabel]').textContent = cat === C[1] ? '保底系数' : '每次扣减值';
-            q('[data-unit]').hidden = cat !== C[2];
-            q('[data-target]').hidden = n.algorithm.value !== A[0];
-            q('[data-bands]').hidden = n.algorithm.value === A[0];
-          };
+          jobsVal = linkJobs(c, f, x.biz || un, x.jobs || []),
+          isRatio = () => n.algorithm.value === A[0],
+          readsTarget = () => isRatio() && n.targetMode.value === '读取已有目标',
+          fieldOptions = () => binding.numberFields(c, n.biz.value);
+        const legacyKey = '__previous_source__';
+        function refreshFields(initial) {
+          const all = fieldOptions();
+          const actual = initial ? x.actualKey || (legacySource ? legacyKey : '') : n.actualKey.value;
+          const target = initial ? x.targetKey || '' : n.targetKey.value;
+          const choices = (items, value, prompt) =>
+            '<option value="">' +
+            e(prompt) +
+            '</option>' +
+            items
+              .map(
+                (item) =>
+                  '<option value="' +
+                  e(item.key) +
+                  '" ' +
+                  (item.key === value ? 'selected' : '') +
+                  '>' +
+                  e(item.label || item.key) +
+                  '</option>',
+              )
+              .join('');
+          const prev =
+            legacySource && (x.biz === n.biz.value || n.biz.value === un)
+              ? [{ key: legacyKey, label: legacySource + '（原取值口径）' }]
+              : [];
+          n.actualKey.innerHTML = choices([...prev, ...all], actual, '选择实际值字段');
+          n.targetKey.innerHTML = choices(all, target, '选择已有目标字段');
+        }
+        function preview() {
+          const biz = n.biz.value,
+            jobs = jobsVal(),
+            scope = n.scope.value;
+          const roster = (c.visiblePeople || c.people).filter(
+            (p) =>
+              (biz === un || p.biz === biz) &&
+              (scope === un || p.scope === scope) &&
+              (!jobs.length || jobs.includes(p.job)),
+          );
+          const keys = [n.actualKey.value, readsTarget() && n.targetKey.value].filter(
+            (key) => key && key !== legacyKey,
+          );
+          const person =
+            (keys.length &&
+              roster.find((p) => keys.every((key) => binding.preview(c, key, p).value != null))) ||
+            roster[0];
+          const selected = fieldOptions();
+          const readings = new Map(person ? keys.map((k) => [k, binding.preview(c, k, person)]) : []);
+          function describe(key) {
+            if (!key) return '请选择字段';
+            if (key === legacyKey) return legacySource + '（原取值口径）';
+            const def = selected.find((item) => item.key === key);
+            const point = readings.get(key);
+            const val = point?.value == null || point.value === '' ? '待回传' : String(point.value);
+            const source = [point?.source, point?.demo && point.value != null ? '示例回传' : '']
+              .filter(Boolean)
+              .join('，');
+            return (def?.label || key) + ' ' + val + (source ? '（' + source + '）' : '');
+          }
+          const pieces = [];
+          if (n.actualKey.value) pieces.push('实际值：' + describe(n.actualKey.value));
+          if (readsTarget() && n.targetKey.value) pieces.push('目标值：' + describe(n.targetKey.value));
+          if (isRatio() && !readsTarget() && n.target.value) pieces.push('固定目标：' + n.target.value);
+          const actualValue = readings.get(n.actualKey.value)?.value;
+          const targetValue = readsTarget() ? readings.get(n.targetKey.value)?.value : n.target.value;
+          if (isRatio() && num(actualValue) && num(targetValue)) {
+            if (+targetValue === 0) pieces.push('目标值为零，暂无法计算');
+            else pieces.push('本期绩效系数 ' + Number((actualValue / targetValue).toFixed(4)));
+          }
+          q('[data-readout]').textContent = pieces.length
+            ? [c.month, person ? person.name + '（' + person.id + '）' : '当前范围暂无人员', ...pieces].join(
+                ' · ',
+              )
+            : '选择已有业务字段后，可查看本期取值。';
+        }
+        function toggle() {
+          const cat = n.category.value;
+          q('[data-kind=base]').hidden = cat !== C[0];
+          q('[data-kind=score]').hidden = cat !== C[3];
+          q('[data-kind=adjust]').hidden = ![C[1], C[2]].includes(cat);
+          q('[data-adjustlabel]').textContent = cat === C[1] ? '保底系数' : '每次扣减值';
+          q('[data-unit]').hidden = cat !== C[2];
+          q('[data-target-mode]').hidden = !isRatio();
+          q('[data-target]').hidden = !isRatio() || readsTarget();
+          q('[data-target-field]').hidden = !readsTarget();
+          q('[data-bands]').hidden = isRatio();
+          preview();
+        }
+        if (standard) {
+          n.category.disabled = true;
+          n.algorithm.disabled = true;
+        }
+        refreshFields(true);
         toggle();
-        n.category.onchange = n.algorithm.onchange = toggle;
-        f.querySelectorAll('[name=jobs]').forEach(
-          (el) => (el.onchange = () => (q('[data-jobsum]').textContent = jobsVal().join('、') || '全部岗位')),
-        );
+        n.biz.addEventListener('change', () => {
+          refreshFields(false);
+          preview();
+        });
+        f.addEventListener('change', toggle);
+        n.target.addEventListener('input', preview);
         q('[data-cancel]').onclick = () => c.close();
-        f.onsubmit = (ev) => {
+        f.onsubmit = async (ev) => {
           ev.preventDefault();
-          if (!allowed(c, 'config')) return;
-          const v = Object.fromEntries(new FormData(f)),
+          const submit = f.querySelector('[type="submit"]');
+          if (!allowed(c, 'config') || submit.disabled) return;
+          const v = Object.fromEntries(new FormData(f));
+          v.category = n.category.value;
+          v.algorithm = n.algorithm.value;
+          const actualKey = v.actualKey === legacyKey ? '' : v.actualKey,
+            targetKey = readsTarget() ? v.targetKey : '',
+            actual = fieldOptions().find((item) => item.key === actualKey),
+            boundRatio = v.category === C[0] && isRatio() && Boolean(actual),
             m = normalize({
               ...x,
-              id: x.id || id(),
+              id: orig?.id || id(),
               biz: v.biz,
               business: v.biz,
               scope: v.scope,
@@ -505,9 +684,17 @@
               definition: v.definition.trim(),
               category: v.category,
               algorithm: v.category === C[0] ? v.algorithm : v.category === C[3] ? '人工评分' : '',
-              target: v.category === C[0] ? v.target : '',
+              target: v.category === C[0] && isRatio() && !readsTarget() ? v.target : '',
+              actualKey: v.category === C[0] ? actualKey : '',
+              targetKey: v.category === C[0] ? targetKey : '',
+              targetMode: v.category === C[0] && isRatio() ? (readsTarget() ? 'field' : 'fixed') : '',
+              standardBinding: boundRatio,
+              customRule: boundRatio,
               bands: v.bands.trim(),
-              source: v.category === C[0] ? v.source.trim() : '人工确认',
+              source:
+                v.category === C[0]
+                  ? actual?.label || (v.actualKey === legacyKey ? legacySource : '')
+                  : '人工确认',
               condition: v.condition.trim(),
               unit: v.category === C[2] ? v.unit : '系数',
               adjustValue: v.adjustValue === '' ? null : +v.adjustValue,
@@ -523,7 +710,15 @@
               version: (x.version || 0) + 1,
               updatedAt: now(),
             });
-          let err = checkMetric(m);
+          let err = '';
+          if (m.category === C[0] && !m.source) err = '请选择实际值字段。';
+          else if (m.category === C[0] && readsTarget() && !targetKey) err = '请选择已有目标对应的字段。';
+          else if (m.category === C[0] && readsTarget() && !actual)
+            err = '读取已有目标时，请同时选择实际值字段。';
+          else if (m.category === C[0] && isRatio() && !readsTarget() && (!num(m.target) || +m.target <= 0))
+            err = '固定目标值须大于零。';
+          else if (!m.name.trim() || !m.definition.trim()) err = '请填写指标名称和指标定义。';
+          else if (!boundRatio) err = checkMetric(m);
           if (
             !err &&
             c.db.metrics.some(
@@ -539,6 +734,37 @@
           if (err) {
             q('[role=alert]').textContent = err;
             return;
+          }
+          if (boundRatio) {
+            submit.disabled = true;
+            try {
+              const store = window.PerfRuleStore;
+              const previous = versionOfMetric(m);
+              if (previous?.status === 'draft')
+                throw Error('此指标有尚未发布的计算方法草稿，请先在“设置计算方法”中处理。');
+              const rule = binding.ratio(actualKey, targetKey, m.target);
+              const issue = window.PerfRuleEngine.validate(rule);
+              if (issue) throw Error(issue);
+              store.registerMetric(m);
+              const record = await store.saveRule(
+                {
+                  id: previous?.id || 'metric-rule-' + m.id,
+                  name: m.name + '计分规则',
+                  metricId: m.id,
+                  biz: m.biz,
+                  scope: m.scope,
+                  jobs: m.jobs,
+                  effectiveFrom: c.month,
+                  rule,
+                },
+                true,
+              );
+              m.version = record.version;
+            } catch (ex) {
+              q('[role=alert]').textContent = ex.message;
+              submit.disabled = false;
+              return;
+            }
           }
           if (!orig) c.db.metrics.unshift(m);
           else
@@ -562,20 +788,25 @@
       },
     );
   }
+  api.openSalesExample = (c) =>
+    window.PerfMetricBindings.example(c, () =>
+      editMetric(c, null, window.PerfMetricBindings.exampleMetric()),
+    );
   const pages = (window.PerfAdminPages ||= {});
   pages.library = (c) => {
     const s = ui.library,
       ms = c.db.metrics.map((m) => resolveMetric(m, c.month)),
-      jobs = unique(ms.flatMap((m) => m.jobs || [])).sort(),
+      jobs = window.PerfMetricBindings.jobs(c, s.filters.biz),
       filters = filterBox(c, 'library', [
         ['name', '指标名称'],
         ['category', '指标分类', C],
         ['biz', '业务线', unique(ms.map((m) => m.biz))],
-        ['job', '适用岗位', unique([...jobs, ...c.people.map((p) => p.job)])],
+        ['job', '适用岗位', jobs],
       ]),
       rows = validRows(ms, s),
       pagenav = pg(c, 'library', rows.length);
     c.on('[data-m-new]', 'click', () => editMetric(c));
+    c.on('[data-m-example]', 'click', () => api.openSalesExample(c));
     c.on('[data-m-custom]', 'click', () => newCustom(c));
     c.on('[data-m-configure]', 'click', (_, el) => {
       const m = c.db.metrics.find((x) => x.id === el.dataset.mConfigure);
@@ -601,11 +832,8 @@
             ['指标定义', m.definition],
             ...(m.customRule
               ? [
-                  ['计分方式', customAlgorithm],
-                  [
-                    '本月适用规则',
-                    m.ruleRecord ? m.ruleRecord.name + ' · V' + m.ruleRecord.version : '暂无已发布版本',
-                  ],
+                  ['计分方式', m.standardBinding && simpleRatio(m.ruleRecord) ? A[0] : customAlgorithm],
+                  ['本月适用规则', m.ruleRecord ? metricRuleLabel(m) : '暂无已发布版本'],
                   ['取值字段', m.ruleRecord?.rule?.fields.map((x) => x.label || x.key).join('、') || '—'],
                 ]
               : m.category === C[3]
@@ -657,6 +885,7 @@
     window.PerfExchangeAdmin?.bind(c);
     const actions =
       (allowed(c, 'config') ? button('m-new', '＋ 新增指标', 'pa-primary') : '') +
+      (window.PerfMetricBindings ? button('m-example', '销量达成示例', '') : '') +
       (allowed(c, 'config') && window.PerfRuleEditor ? button('m-custom', '新增自定义指标', '') : '') +
       (window.PerfSalesLibrary && window.SalesRuleCatalog ? button('m-sales', '销售指标与来源', '') : '') +
       (window.PerfExchangeAdmin?.buttons(c) || '') +
@@ -679,14 +908,16 @@
                 e(m.jobs.join('、') || '全部岗位'),
                 e(
                   m.customRule
-                    ? customAlgorithm
+                    ? m.algorithm || customAlgorithm
                     : m.algorithm || ([C[1], C[2]].includes(m.category) ? '条件调整' : '—'),
                 ),
                 `<span class="pa-badge ${checkMetric(m) ? 'warn' : 'ok'}">${checkMetric(m) ? '待完善' : '可选用'}</span>`,
                 button('m-info', '查看', 'pa-link', m.id) +
-                  (allowed(c, 'config') && !m.customRule ? button('m-edit', '编辑', 'pa-link', m.id) : '') +
+                  (allowed(c, 'config') && (!m.customRule || (m.standardBinding && simpleRatio(m.ruleRecord)))
+                    ? button('m-edit', '编辑', 'pa-link', m.id)
+                    : '') +
                   (allowed(c, 'config') && m.category === C[0] && window.PerfRuleEditor
-                    ? button('m-configure', '配置规则', 'pa-link', m.id)
+                    ? button('m-configure', '设置计算方法', 'pa-link', m.id)
                     : ''),
               ]),
             )
@@ -709,7 +940,7 @@
           weighted(m) ? e(m.weight) + '%' : '—',
           e(
             m.ruleRecord
-              ? m.ruleRecord.name + ' · V' + m.ruleRecord.version
+              ? metricRuleLabel(m)
               : m.category === C[3]
                 ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分 · ${m.manualScore?.criteria || '待配置'}`
                 : m.category === C[0]
@@ -812,7 +1043,7 @@
                       e(m.name),
                       e(m.category),
                       m.ruleRecord
-                        ? e(m.ruleRecord.name + ' · V' + m.ruleRecord.version)
+                        ? e(metricRuleLabel(m))
                         : m.category === C[0] && m.algorithm === A[0]
                           ? `<input data-plan-target="${i}" type="number" step="any" style="width:83px" aria-label="${e(m.name)}本期目标" value="${e(m.target)}">`
                           : e(

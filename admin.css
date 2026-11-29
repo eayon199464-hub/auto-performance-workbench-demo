@@ -489,6 +489,7 @@
   background: #13203266;
 }
 .pa-overlay[hidden],
+.pa-modal [hidden],
 .pa-shell [hidden] {
   display: none !important;
 }

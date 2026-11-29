@@ -1,8 +1,8 @@
 /* Shared configuration validation for the offline demo and the local rules service. */
 (function (root, create) {
-  if (typeof module === 'object' && module.exports) module.exports = create(require('./rule-engine.js'));
-  else root.PerfRuleModel = create(root.PerfRuleEngine);
-})(globalThis, function (engine) {
+  if (typeof module === 'object' && module.exports) module.exports = create(require('./rule-engine.js'), require('./metric-bindings.js'));
+  else root.PerfRuleModel = create(root.PerfRuleEngine, root.PerfMetricBindings);
+})(globalThis, function (engine, bindings) {
   'use strict';
   const types = ['number', 'date', 'text', 'enum', 'boolean'];
   const month = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -32,7 +32,7 @@
   const string = (v) => typeof v === 'string' && v.trim();
   function fields(s, catalog) {
     const items = new Map();
-    for (const f of [...builtins, ...catalog, ...s.fields]) items.set(f.key, f);
+    for (const f of [...builtins, ...(bindings?.sourceFields || []), ...catalog, ...s.fields]) items.set(f.key, f);
     return [...items.values()];
   }
   function subject(f, p) {
@@ -77,11 +77,13 @@
   function saveRule(s, incoming, publish, allFields) {
     const now = new Date().toISOString(),
       id = incoming.id;
-    if (!string(id) || !string(incoming.name)) fail('请填写规则名称');
+    if (!string(id)) fail('缺少规则标识，请重新打开编辑器');
+    if (publish && !string(incoming.name)) fail('请填写规则名称');
     if (
-      !month.test(incoming.effectiveFrom) ||
-      (incoming.effectiveTo &&
-        (!month.test(incoming.effectiveTo) || incoming.effectiveTo < incoming.effectiveFrom))
+      publish &&
+      (!month.test(incoming.effectiveFrom) ||
+        (incoming.effectiveTo &&
+          (!month.test(incoming.effectiveTo) || incoming.effectiveTo < incoming.effectiveFrom)))
     )
       fail('请核对生效和截止月份');
     const versions = s.versions.filter((v) => v.id === id);
@@ -96,7 +98,7 @@
     const record = {
       ...incoming,
       id,
-      name: incoming.name.trim(),
+      name: String(incoming.name || '').trim(),
       metricId,
       version,
       status: publish ? 'published' : 'draft',
@@ -108,8 +110,15 @@
       if (record.rule.scope !== (metricId ? 'metric' : 'total')) fail('规则作用层级与指标不一致');
       if (metricId && record.rule.branches.some((b) => b.action.type === 'amount'))
         fail('金额须单列，不能用作加权绩效系数');
-      if (metricId && record.metric?.customRule && record.rule.branches.every((b) => b.action.type !== 'set'))
-        fail('新建基础绩效指标至少需要一个能算出系数的分支');
+      if (metricId) {
+        const index = record.rule.branches.findIndex((branch) => branch.action.type !== 'set');
+        if (index !== -1)
+          fail(
+            '第 ' +
+              (index + 1) +
+              ' 项需要已有绩效系数才能调整。请在“执行结果”选择“使用此结果作为本指标系数”，再选择业务字段、计算式或固定值。',
+          );
+      }
       for (const f of record.rule.fields || []) {
         const registered = allFields.find((x) => x.key === f.key);
         if (!registered || registered.type !== f.type) fail('请核对规则中的字段与目录：' + f.label);
@@ -279,7 +288,7 @@
   }
   function values(s, period, p, catalog = []) {
     const [year, monthNo] = period.split('-').map(Number);
-    const out = Object.assign(Object.create(null), {
+    const out = Object.assign(Object.create(null), bindings?.demoValues(period, p), {
       periodEnd: new Date(Date.UTC(year, monthNo, 0)).toISOString().slice(0, 10),
       job: p.job,
       business: p.biz,

@@ -7,7 +7,7 @@
         /[&<>"']/g,
         (k) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[k],
       );
-  const view = (v) => (v == null || v === '' ? '未取数' : v === true ? '是' : v === false ? '否' : String(v));
+  const view = (v) => (v == null || v === '' ? '待回传' : v === true ? '是' : v === false ? '否' : String(v));
   function source(field, dict) {
     let f = { ...dict.get(field.key), ...field };
     const seen = new Set();
@@ -57,14 +57,14 @@
             ]
           : [['return', '模拟大数据回传']];
     if (fact) return [['request', '登记 VHOME 更正', !c.isOpen('correction')]];
-    return hr && c.isOpen('data') ? [['initial', '模拟首次取数']] : [];
+    return [];
   }
   function panel(c, x, mode, rules) {
     const list = rows(c, x, rules);
     if (!list.length) return '';
     return (
-      '<h3>规则取值依据</h3><div class="pa-scroll"><table class="pa-table"><thead><tr>' +
-      ['字段', '来源 / 可用情况', '粒度 / 对象', '本次计算取值', '取数或更正记录', '操作']
+      '<h3>取值明细</h3><div class="pa-scroll"><table class="pa-table"><thead><tr>' +
+      ['业务字段', '数据来源', '取值对象', '当期字段值', '取数或更正记录', '操作']
         .map((t) => '<th scope="col">' + t + '</th>')
         .join('') +
       '</tr></thead><tbody>' +
@@ -74,7 +74,7 @@
             '<tr>' +
             [
               h(r.alias ? r.alias + '（取自：' + r.f.label + '）' : r.f.label || r.f.key),
-              h([r.f.source || '来源待确认', r.f.availability || '待确认'].join(' · ')),
+              h(r.f.source || '来源待确认'),
               h([r.f.grain || '待确认', r.subject || '未关联对象'].join(' · ')),
               h(view(r.value)),
               h(
@@ -82,10 +82,14 @@
                   ? '考核期上下文'
                   : (r.fact?.changes || [])
                       .slice(-3)
-                      .map((v) => [v.ref, v.status, view(v.old) + ' → ' + view(v.value)].join(' · '))
+                      .map((v) =>
+                        [v.ref, v.status, view(v.old) + ' → ' + view(v.value), v.receiptRef, v.returnRef]
+                          .filter(Boolean)
+                          .join(' · '),
+                      )
                       .join('；') ||
                       r.fact?.sourceRef ||
-                      '—',
+                      (r.f.demo && r.value != null ? '演示回传' : '—'),
               ),
               actions(c, x, mode, r)
                 .map(
@@ -165,11 +169,10 @@
               (a) => a[0] === phase && !a[2],
             );
         if (!match()) return;
-        const needsVal = ['initial', 'request', 'return'].includes(phase),
-          lockedRef = r.change?.ref || '';
+        const lockedRef = r.change?.ref || '';
         c.modal(
           match()[1],
-          `<form><p class="pa-note">${h(r.f.label)} · ${h(r.subject)} · ${h(c.month)}。${phase === 'request' ? '收到 VHOME 通过回执和一致的大数据回传后才更新。' : '此操作仅记录演示数据。'}</p><div class="pa-form-grid">${needsVal ? `<label>${phase === 'return' ? '大数据回传值' : phase === 'request' ? '申请更正值' : '业务值'}${control(r.f)}</label>` : ''}<label>${phase === 'initial' ? '大数据来源批次' : 'VHOME 单号'}<input required name="ref" maxlength="100" ${lockedRef ? 'readonly' : ''} value="${h(lockedRef)}"></label>${['approve', 'reject', 'return'].includes(phase) ? `<label>${phase === 'return' ? '回传批次' : 'VHOME 回执编号'}<input required maxlength="100" name="receipt"></label>` : ''}</div><p role="alert"></p><footer class="pa-actions"><button type="button" data-back>取消</button><button type="submit" class="pa-primary">确认登记</button></footer></form>`,
+          `<form><p class="pa-note">${h(r.f.label)} · ${h(r.subject)} · ${h(c.month)}。${phase === 'request' ? '收到 VHOME 通过回执和一致的大数据回传后才更新。' : '此操作仅记录演示数据。'}</p><div class="pa-form-grid">${phase === 'request' ? `<label>申请更正值${control(r.f)}</label>` : phase === 'return' ? `<label>模拟回传值<output>${h(view(r.change.value))}</output></label>` : ''}<label>VHOME 单号<input required name="ref" maxlength="100" ${lockedRef ? 'readonly' : ''} value="${h(lockedRef)}"></label>${['approve', 'reject', 'return'].includes(phase) ? `<label>${phase === 'return' ? '回传批次' : 'VHOME 回执编号'}<input required maxlength="100" name="receipt"></label>` : ''}</div><p role="alert"></p><footer class="pa-actions"><button type="button" data-back>取消</button><button type="submit" class="pa-primary">确认登记</button></footer></form>`,
           (dlg) => {
             dlg.querySelector('[data-back]').onclick = back;
             dlg.querySelector('form').onsubmit = async (ev) => {
@@ -187,7 +190,7 @@
                   subject: r.subject,
                   phase,
                   ref: data.ref.trim(),
-                  value: data.value,
+                  value: phase === 'return' ? r.change.value : data.value,
                   sourceRef: data.receipt?.trim() || data.ref.trim(),
                 });
                 if (phase === 'return') reopen(c, r);
@@ -219,7 +222,16 @@
         ...api().globalVersions(x.period, x.p),
       ]
         .filter(Boolean)
-        .map((v) => ({ fields: v.rule.fields.map((field) => ({ field })) }));
+        .map((v) => ({ fields: v.rule.fields.map((field) => ({ field })) }))
+        .concat(
+          x.pl.metrics
+            .filter((m) => !m.customRule && !m.ruleRecord && m.actualKey)
+            .map((m) => ({
+              fields: [m.actualKey, m.targetMode === 'field' && m.targetKey]
+                .filter(Boolean)
+                .map((key) => ({ field: { key } })),
+            })),
+        );
     const facts = api().facts();
     return rules.some((v) =>
       v.fields?.some(({ field }) => {
