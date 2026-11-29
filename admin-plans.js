@@ -84,8 +84,152 @@
     });
     return `<div class="pa-actions" style="margin-top:12px"><small>共 ${total} 条 · 每页 12 条</small><button data-paging="-1" ${s.page === 1 ? 'disabled' : ''}>上一页</button><span>${s.page} / ${max}</span><button data-paging="1" ${s.page === max ? 'disabled' : ''}>下一页</button></div>`;
   };
+  const customAlgorithm = '自定义规则';
+  // Only resolve a version for library selection and draft publication. A
+  // distributed plan always uses its own immutable copy of ruleRecord.
+  function resolveMetric(m, month, person) {
+    const record = window.PerfRuleStore?.metricVersion?.(m.id, month, person);
+    if (record) return { ...m, algorithm: customAlgorithm, customRule: true, ruleRecord: clone(record) };
+    // A legacy metric retains its original method outside the custom version's
+    // period and job scope. New custom metrics have no implicit calculation.
+    const legacy = m.category === C[0] && A.includes(m.algorithm) && Boolean(m.source);
+    return { ...m, customRule: m.customRule && !legacy, ruleRecord: null };
+  }
+  function versionOfMetric(m) {
+    const versions = window.PerfRuleStore?.versions?.() || [];
+    return versions.filter((v) => v.metricId === m.id).sort((a, b) => b.version - a.version)[0];
+  }
+  function openCustom(c, m, template) {
+    if (!allowed(c, 'config') || !window.PerfRuleEditor || !window.PerfRuleStore) return;
+    const previous = versionOfMetric(m);
+    window.PerfRuleStore.registerMetric({
+      id: m.id,
+      name: m.name,
+      definition: m.definition,
+      category: C[0],
+      biz: m.biz,
+      scope: m.scope,
+      jobs: [...(m.jobs || [])],
+      customRule: true,
+      ...(m.catalogEntryId ? { catalogEntryId: m.catalogEntryId } : {}),
+    });
+    window.PerfRuleEditor.open(
+      c,
+      previous
+        ? { metricId: m.id, ruleId: previous.id }
+        : {
+            metricId: m.id,
+            template,
+            name: m.name + '计分规则',
+            month: c.month,
+            record: {
+              id: 'metric-rule-' + m.id,
+              metric: { id: m.id, name: m.name },
+              name: m.name + '计分规则',
+              biz: m.biz || un,
+              scope: m.scope || un,
+              jobs: m.jobs || [],
+              effectiveFrom: c.month,
+            },
+          },
+    );
+  }
+  function newCustom(c, entry) {
+    if (!allowed(c, 'config')) return;
+    const catalogKey = entry ? 'sales-' + entry.id : '';
+    const existing =
+      catalogKey && c.db.metrics.find((m) => m.id === catalogKey || m.catalogEntryId === entry.id);
+    if (existing) {
+      openCustom(c, existing, entry?.rule);
+      return;
+    }
+    const jobs = unique([
+      ...(entry?.jobs || []),
+      ...c.people.map((p) => p.job),
+      ...c.db.metrics.flatMap((m) => m.jobs || []),
+    ]);
+    c.modal(
+      entry ? '从销售资料建立指标' : '新增自定义指标',
+      '<form>' +
+        field('指标名称', input('name', entry?.name, 'required autofocus maxlength="100"')) +
+        field(
+          '指标定义',
+          '<textarea name="definition" required maxlength="2000">' + e(entry?.definition) + '</textarea>',
+        ) +
+        '<div class="pa-form-grid">' +
+        field(
+          '业务线',
+          sel('biz', unique([un, entry?.biz, ...c.people.map((p) => p.biz)]), entry?.biz || un),
+        ) +
+        field('适用层级', sel('scope', unique([un, ...c.people.map((p) => p.scope)]), un)) +
+        '</div>' +
+        '<fieldset><legend>适用岗位（不选适用全部）</legend>' +
+        jobs
+          .map(
+            (j) =>
+              '<label style="display:inline-block;margin:4px 12px 4px 0"><input type="checkbox" name="jobs" value="' +
+              e(j) +
+              '" ' +
+              (entry?.jobs?.includes(j) ? 'checked' : '') +
+              '>' +
+              e(j) +
+              '</label>',
+          )
+          .join('') +
+        '</fieldset>' +
+        footer('下一步：配置规则') +
+        '</form>',
+      (d) => {
+        const f = d.querySelector('form');
+        f.querySelector('[data-cancel]').onclick = c.close;
+        f.onsubmit = (ev) => {
+          ev.preventDefault();
+          if (!allowed(c, 'config')) return;
+          const data = new FormData(f),
+            m = {
+              id: catalogKey || id(),
+              name: data.get('name').trim(),
+              definition: data.get('definition').trim(),
+              biz: data.get('biz'),
+              scope: data.get('scope'),
+              jobs: data.getAll('jobs'),
+              category: C[0],
+              customRule: true,
+              ...(entry ? { catalogEntryId: entry.id } : {}),
+            };
+          let msg = '';
+          if (!m.name || !m.definition) msg = '请填写指标名称和定义。';
+          if (
+            c.db.metrics.some(
+              (x) =>
+                x.name === m.name &&
+                x.biz === m.biz &&
+                x.scope === m.scope &&
+                [...(x.jobs || [])].sort().join() === [...m.jobs].sort().join(),
+            )
+          )
+            msg = '同一范围已有此指标，请在指标列表中为其配置规则。';
+          if (msg) {
+            f.querySelector('[role=alert]').textContent = msg;
+            return;
+          }
+          openCustom(c, m, entry?.rule);
+        };
+      },
+    );
+  }
+  api.newCustom = newCustom;
+  api.resolveMetric = resolveMetric;
   function checkMetric(m) {
     if (!m.name?.trim() || !m.definition?.trim()) return '请填写指标名称和指标定义。';
+    if (m.customRule || m.ruleRecord) {
+      const v = m.ruleRecord;
+      if (!v || v.status !== 'published' || !v.rule || v.metricId !== m.id)
+        return '本月暂无适用的已发布规则。';
+      if (m.category !== C[0] || v.rule.scope !== 'metric') return '基础绩效须绑定指标级规则。';
+      if (!window.PerfRuleEngine) return '规则引擎未加载。';
+      return window.PerfRuleEngine.validate(v.rule);
+    }
     if (m.category === C[3]) {
       const v = m.manualScore || {};
       if (!num(v.min) || !num(v.max) || +v.min < 0 || +v.max <= 0 || +v.min >= +v.max || !v.criteria?.trim())
@@ -421,7 +565,7 @@
   const pages = (window.PerfAdminPages ||= {});
   pages.library = (c) => {
     const s = ui.library,
-      ms = c.db.metrics,
+      ms = c.db.metrics.map((m) => resolveMetric(m, c.month)),
       jobs = unique(ms.flatMap((m) => m.jobs || [])).sort(),
       filters = filterBox(c, 'library', [
         ['name', '指标名称'],
@@ -432,10 +576,16 @@
       rows = validRows(ms, s),
       pagenav = pg(c, 'library', rows.length);
     c.on('[data-m-new]', 'click', () => editMetric(c));
+    c.on('[data-m-custom]', 'click', () => newCustom(c));
+    c.on('[data-m-configure]', 'click', (_, el) => {
+      const m = c.db.metrics.find((x) => x.id === el.dataset.mConfigure);
+      if (m) openCustom(c, m);
+    });
+    c.on('[data-m-sales]', 'click', () => window.PerfSalesLibrary?.open(c));
     c.on('[data-m-edit]', 'click', (_, el) =>
       editMetric(
         c,
-        ms.find((m) => m.id === el.dataset.mEdit),
+        c.db.metrics.find((m) => m.id === el.dataset.mEdit),
       ),
     );
     c.on('[data-m-info]', 'click', (_, el) => {
@@ -449,21 +599,30 @@
             ['业务线', m.biz],
             ['适用岗位', m.jobs.join('、') || '全部岗位'],
             ['指标定义', m.definition],
-            ...(m.category === C[3]
+            ...(m.customRule
               ? [
-                  ['评分范围', (m.manualScore?.min ?? '—') + ' 至 ' + (m.manualScore?.max ?? '—') + ' 分'],
-                  ['评分标准', m.manualScore?.criteria],
+                  ['计分方式', customAlgorithm],
+                  [
+                    '本月适用规则',
+                    m.ruleRecord ? m.ruleRecord.name + ' · V' + m.ruleRecord.version : '暂无已发布版本',
+                  ],
+                  ['取值字段', m.ruleRecord?.rule?.fields.map((x) => x.label || x.key).join('、') || '—'],
                 ]
-              : weighted(m)
+              : m.category === C[3]
                 ? [
-                    ['业务值', m.source],
-                    ['计分方式', m.algorithm],
-                    ['目标值 / 分档', m.algorithm === A[0] ? m.target : m.bands],
+                    ['评分范围', (m.manualScore?.min ?? '—') + ' 至 ' + (m.manualScore?.max ?? '—') + ' 分'],
+                    ['评分标准', m.manualScore?.criteria],
                   ]
-                : [
-                    ['触发条件', m.condition],
-                    ['调整值', m.adjustValue == null ? '待配置' : m.adjustValue + ' ' + (m.unit || '系数')],
-                  ]),
+                : weighted(m)
+                  ? [
+                      ['业务值', m.source],
+                      ['计分方式', m.algorithm],
+                      ['目标值 / 分档', m.algorithm === A[0] ? m.target : m.bands],
+                    ]
+                  : [
+                      ['触发条件', m.condition],
+                      ['调整值', m.adjustValue == null ? '待配置' : m.adjustValue + ' ' + (m.unit || '系数')],
+                    ]),
             ['配置版本', 'V' + m.version],
           ]
             .map((v) => row(v.map((z) => e(z || '—'))))
@@ -498,6 +657,8 @@
     window.PerfExchangeAdmin?.bind(c);
     const actions =
       (allowed(c, 'config') ? button('m-new', '＋ 新增指标', 'pa-primary') : '') +
+      (allowed(c, 'config') && window.PerfRuleEditor ? button('m-custom', '新增自定义指标', '') : '') +
+      (window.PerfSalesLibrary && window.SalesRuleCatalog ? button('m-sales', '销售指标与来源', '') : '') +
       (window.PerfExchangeAdmin?.buttons(c) || '') +
       button('m-logs', '变更记录', '') +
       button('m-export', '导出', '');
@@ -516,10 +677,17 @@
                 e(m.biz),
                 e(m.scope),
                 e(m.jobs.join('、') || '全部岗位'),
-                e(m.algorithm || ([C[1], C[2]].includes(m.category) ? '条件调整' : '—')),
+                e(
+                  m.customRule
+                    ? customAlgorithm
+                    : m.algorithm || ([C[1], C[2]].includes(m.category) ? '条件调整' : '—'),
+                ),
                 `<span class="pa-badge ${checkMetric(m) ? 'warn' : 'ok'}">${checkMetric(m) ? '待完善' : '可选用'}</span>`,
                 button('m-info', '查看', 'pa-link', m.id) +
-                  (allowed(c, 'config') ? button('m-edit', '编辑', 'pa-link', m.id) : ''),
+                  (allowed(c, 'config') && !m.customRule ? button('m-edit', '编辑', 'pa-link', m.id) : '') +
+                  (allowed(c, 'config') && m.category === C[0] && window.PerfRuleEditor
+                    ? button('m-configure', '配置规则', 'pa-link', m.id)
+                    : ''),
               ]),
             )
             .join(''),
@@ -540,11 +708,13 @@
           e(m.category),
           weighted(m) ? e(m.weight) + '%' : '—',
           e(
-            m.category === C[3]
-              ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分 · ${m.manualScore?.criteria || '待配置'}`
-              : m.category === C[0]
-                ? m.algorithm + ' · ' + (m.algorithm === A[0] ? m.target : m.bands)
-                : `${m.condition || '待配置'} · ${m.adjustValue ?? '—'} ${m.unit || '系数'}`,
+            m.ruleRecord
+              ? m.ruleRecord.name + ' · V' + m.ruleRecord.version
+              : m.category === C[3]
+                ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分 · ${m.manualScore?.criteria || '待配置'}`
+                : m.category === C[0]
+                  ? m.algorithm + ' · ' + (m.algorithm === A[0] ? m.target : m.bands)
+                  : `${m.condition || '待配置'} · ${m.adjustValue ?? '—'} ${m.unit || '系数'}`,
           ),
         ]),
       )
@@ -585,10 +755,23 @@
     const group = () => eligible.find((x) => grp(x) === chosen),
       participants = () => eligible.filter((x) => grp(x) === chosen),
       available = (m) => compatible(m, group()) && !checkMetric(m),
-      pickable = () => c.db.metrics.filter((m) => available(m) && !items.some((x) => x.id === m.id));
+      pickable = () =>
+        c.db.metrics
+          .map((m) => resolveMetric(m, c.month, group()))
+          .filter((m) => available(m) && !items.some((x) => x.id === m.id));
+    function refreshDraftMetrics() {
+      items = items.map((m) => {
+        const master = c.db.metrics.find((x) => x.id === m.id);
+        if (!master) return m;
+        const next = resolveMetric(master, c.month, group());
+        if (next.customRule || m.customRule || m.ruleRecord) return { ...clone(next), weight: m.weight };
+        return m;
+      });
+    }
+    refreshDraftMetrics();
     c.modal(
       (rev ? '修订' : editing ? '编辑' : '新建') + '岗位方案',
-      `<form>${field('组织 / 层级 / 岗位', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset><legend>方案指标</legend><div data-items></div><div class="pa-actions" style="justify-content:flex-start;margin:12px 0"><select name="metric" aria-label="可选指标"></select>${button('add', '加入方案', '')}</div><p class="pa-note" data-total></p></fieldset><fieldset><legend>接收人员</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
+      `<form>${field('组织 / 层级 / 岗位', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset><legend>方案指标</legend><div data-items></div><div class="pa-actions" style="justify-content:flex-start;margin:12px 0"><input name="metricSearch" type="search" aria-label="搜索可选指标" placeholder="搜索指标名称"><select name="metric" aria-label="可选指标"></select>${button('add', '加入方案', '')}</div><p class="pa-note" data-total></p></fieldset><fieldset><legend>接收人员</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
       (d) => {
         const f = d.querySelector('form'),
           q = (k) => f.querySelector(k),
@@ -610,7 +793,7 @@
             `基础绩效 ${b}% ＋ 行为评价 ${a}% ＝ ${pct(b + a)}%（下发须为 100%）`;
         };
         const draw = () => {
-          const opts = pickable();
+          const opts = pickable().filter((m) => m.name.includes(f.elements.metricSearch.value.trim()));
           q('[name=metric]').innerHTML =
             '<option value="">选择要加入的指标</option>' +
             C.map(
@@ -628,15 +811,17 @@
                     row([
                       e(m.name),
                       e(m.category),
-                      m.category === C[0] && m.algorithm === A[0]
-                        ? `<input data-plan-target="${i}" type="number" step="any" style="width:83px" aria-label="${e(m.name)}本期目标" value="${e(m.target)}">`
-                        : e(
-                            m.category === C[3]
-                              ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分`
-                              : m.category === C[0]
-                                ? m.bands || '待配置'
-                                : m.condition || '—',
-                          ),
+                      m.ruleRecord
+                        ? e(m.ruleRecord.name + ' · V' + m.ruleRecord.version)
+                        : m.category === C[0] && m.algorithm === A[0]
+                          ? `<input data-plan-target="${i}" type="number" step="any" style="width:83px" aria-label="${e(m.name)}本期目标" value="${e(m.target)}">`
+                          : e(
+                              m.category === C[3]
+                                ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分`
+                                : m.category === C[0]
+                                  ? m.bands || '待配置'
+                                  : m.condition || '—',
+                            ),
                       weighted(m)
                         ? `<input data-weight="${i}" type="number" min="0" max="100" step="0.01" style="width:78px" aria-label="${e(m.name)}权重" value="${e(m.weight)}">`
                         : '不占权重',
@@ -686,6 +871,7 @@
           });
           draw();
         };
+        f.elements.metricSearch.oninput = draw;
         f.elements.title.oninput = () => {
           isDirty = true;
         };
@@ -693,6 +879,7 @@
           chosen = f.elements.group.value;
           selectedPeople = null;
           items = items.filter((m) => compatible(m, group()));
+          refreshDraftMetrics();
           if (!isDirty) f.elements.title.value = group().job + '月度绩效方案';
           draw();
           drawRecipients();
@@ -776,6 +963,17 @@
           c.db.plans.find((v) => v.id === p.priorId)?.people.some((y) => !p.people.some((x) => x.id === y.id))
         )
           return '修订版下发必须覆盖原版全部人员，请补全名单。';
+        for (const m of p.metrics) {
+          const master = c.db.metrics.find((x) => x.id === m.id);
+          if (!master) continue;
+          const current = resolveMetric(master, p.month, p);
+          if (
+            (current.customRule || m.customRule || m.ruleRecord) &&
+            (current.ruleRecord?.id !== m.ruleRecord?.id ||
+              current.ruleRecord?.version !== m.ruleRecord?.version)
+          )
+            return m.name + '的适用规则已变更，请重新编辑草稿并保存。';
+        }
         return checkPlan(p);
       });
     const errs = errors();

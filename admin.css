@@ -855,3 +855,12 @@
     min-height: 38px;
   }
 }
+
+/* Keep the source reference and its action visible together on desktop. */
+.pa-modal:has([data-sale-act]) {
+  width: min(1240px, 100%);
+}
+.pa-modal:has([data-sale-act]) td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

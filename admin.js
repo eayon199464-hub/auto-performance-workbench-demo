@@ -6,6 +6,7 @@
   const menus = {
     home: '工作台',
     library: '指标库',
+    rules: '规则与字段配置',
     plans: '岗位方案与下发',
     tracking: '绩效过程跟踪',
     tasks: '综合评价与扣罚',
@@ -14,7 +15,7 @@
     mine: '我的绩效',
   };
   const scopes = {
-    后台HRBP: ['home', 'library', 'plans', 'tracking', 'tasks', 'results', 'calendar'],
+    后台HRBP: ['home', 'library', 'rules', 'plans', 'tracking', 'tasks', 'results', 'calendar'],
     后台业务老师: ['home', 'tracking', 'tasks', 'results'],
     区域总: ['home', 'plans', 'tracking', 'tasks', 'results'],
     '1+N店长': ['home', 'plans', 'tracking', 'results'],
@@ -334,6 +335,7 @@
   };
   const mainActions = {
     library: '维护指标与计分规则',
+    rules: '配置指标、全局规则及业务字段',
     plans: '查看岗位方案与下发记录',
     tracking: '查看业务值和达成情况',
     tasks: '办理综合评价与扣罚',
@@ -529,9 +531,23 @@
         bindings.push({ selector, event, fn });
       },
     };
+    window.PerfRuleStore?.connect(ctx);
     const page = session.view;
-    const contents = pages[page](ctx);
+    const config = window.PerfRuleStore;
+    const waiting =
+      config &&
+      !config.ready() &&
+      ['rules', 'results', 'tasks', 'mine', 'tracking', 'plans', 'library', 'home'].includes(page);
+    const contents = waiting
+      ? '<section class="pa-card"><p role="status">' +
+        esc(config.error() || '正在读取规则数据库…') +
+        '</p><button type="button" data-reconnect>重新连接</button></section>'
+      : (page === 'rules' && config ? '<p class="pa-note">保存位置 · ' + esc(config.mode()) + '</p>' : '') +
+        pages[page](ctx);
     root.innerHTML = shell(ctx, contents);
+    root
+      .querySelector('[data-reconnect]')
+      ?.addEventListener('click', () => config.reload().catch((e) => toast(e.message)));
     for (const { selector, event, fn } of bindings) {
       root.querySelectorAll(selector).forEach((el) => el.addEventListener(event, (e) => fn(e, el)));
     }
@@ -555,6 +571,10 @@
     });
     if (page === 'home') session.options.bindLegacyHome?.(month, role, refresh);
     document.title = menus[page] + ' · 综合绩效运营平台';
+    if (!waiting && session.showSalesCatalog && page === 'library') {
+      session.showSalesCatalog = false;
+      window.PerfSalesLibrary?.open(ctx);
+    }
   }
   function isAdminRoute(raw) {
     const key = raw.split(/[/?]/)[0];
@@ -571,6 +591,8 @@
       const priorMonth = readSession('performance.admin.month');
       if (/^\d{4}-(0[1-9]|1[0-2])$/.test(priorMonth)) session.month = priorMonth;
     }
+    session.showSalesCatalog =
+      sub === 'library' && new URLSearchParams(raw.split('?')[1] || '').get('source') === 'sales';
     const linkedMonth = new URLSearchParams(raw.split('?')[1] || '').get('month');
     if (/^\d{4}-(0[1-9]|1[0-2])$/.test(linkedMonth || '')) {
       session.month = linkedMonth;
@@ -607,6 +629,9 @@
   }
   const brandImage =
     'data:image/png;base64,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';
+  document.addEventListener('performance-rule-update', () => {
+    if (!session.dialog) refresh();
+  });
   window.PerfAdmin = { mount, isAdminRoute, close };
   window.addEventListener('storage', (e) => {
     if (e.key !== storageKey || !isAdminRoute(location.hash.slice(1))) return;

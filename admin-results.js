@@ -64,7 +64,7 @@
                     by: owner(p),
                   };
               }
-              if (calc({ p, pl, r }).value != null) {
+              if (compute({ p, pl, r }, true).value != null) {
                 r.state = '已发布';
                 r.published = '演示初始发布';
                 r.log.push({ at: '演示初始发布', role: '后台HRBP', text: '本期示例核对并发布' });
@@ -72,19 +72,27 @@
             }
           }
         }
-        return { p, pl, r };
+        const x = { p, pl, r, db: c.db, period: c.month };
+        if (locked(x) && !r.calculationSnapshot) r.calculationSnapshot = copy(compute(x, true));
+        return x;
       });
   const byId = (c, id) => records(c).find((x) => x.p.id === id && x.pl),
     locked = (x) => x.r.state !== '待月结',
     pending = (x) =>
       x.r.changes.some((z) => ['待VHOME回执', '待大数据回传'].includes(z.state)) ||
-      x.r.appeals.some((z) => z.state === '待处理');
+      x.r.appeals.some((z) => z.state === '待处理') ||
+      window.PerfRuleFactsUI?.pending(x);
   function money(m) {
     return (
       m.category === penalty && /金额|元/.test([m.adjustUnit, m.penaltyUnit, m.unit, m.adjustType].join(' '))
     );
   }
+  const copy = (v) => JSON.parse(JSON.stringify(v));
+  const usesRule = (m) => m.category === base && !!(m.customRule || m.ruleRecord);
   function calc(x) {
+    return (x.r && locked(x) && x.r.calculationSnapshot) || compute(x, !!x.r && locked(x));
+  }
+  function compute(x, historical = false) {
     if (!x.pl) return { value: null, reason: '未下发方案', ds: [] };
     let total = 0,
       weight = 0,
@@ -92,6 +100,32 @@
       debit = 0,
       amount = 0,
       reason = '';
+    const store = window.PerfRuleStore,
+      period = x.period || x.pl.month,
+      rules = [];
+    if (!historical && store && ((store.ready && !store.ready()) || store.error?.()))
+      reason = '规则服务尚未就绪，本期结果待核对';
+    const values = (!historical && store?.values(period, x.p)) || {};
+    const evaluate = (rec, state, subject) => {
+      const out = window.PerfRuleEngine?.evaluate(rec.rule, values, state) || {
+        status: 'error',
+        reason: '规则引擎不可用',
+      };
+      rules.push({
+        name: rec.name || subject,
+        subject,
+        version: rec.version,
+        order: rec.rule.order,
+        status: out.status,
+        reason: out.reason,
+        branch: out.status === 'applied' ? out.trace?.find((t) => t.matched)?.label || out.branchId : '',
+        trace: out.trace || [],
+        fields: (rec.rule.fields || []).map((f) => ({ field: f, value: values[f.key] ?? null })),
+        before: state,
+        after: { coefficient: out.coefficient, amount: out.amount },
+      });
+      return out;
+    };
     const ds = x.pl.metrics.map((m) => {
       const v = x.r.values[m.id],
         t = x.r.manual[m.id];
@@ -103,7 +137,17 @@
         if (m.category === base || m.category === behavior) {
           if (!finite(m.weight) || +m.weight <= 0) throw Error('权重异常');
           weight += +m.weight;
-          if (m.category === base) {
+          if (usesRule(m)) {
+            const rec = m.ruleRecord || (!historical && store?.metricVersion(m.id, period, x.p));
+            if (!rec?.rule || historical)
+              throw Error(historical ? '历史自定义结果缺少计算快照' : '无已发布的适用指标规则');
+            const out = evaluate(rec, { coefficient: null, amount: 0 }, m.name);
+            if (out.status !== 'applied' || !finite(out.coefficient))
+              throw Error(out.reason || '指标规则未产生系数');
+            score = out.coefficient;
+            input = score;
+            amount += out.amount || 0;
+          } else if (m.category === base) {
             input = v;
             if (!finite(v)) throw Error('待大数据提供业务值');
             if (m.algorithm === '达成率' && !(+m.target > 0)) throw Error('目标值无效');
@@ -146,8 +190,72 @@
     });
     if (Math.abs(weight - 100) > 0.000001) reason ||= '总权重非 100%';
     if (minimum != null && debit > 0) reason ||= '保护与扣罚同时触发，执行顺序待确认';
+    let coefficient = reason ? null : Math.max(total, minimum ?? -Infinity) - debit;
+    const globals = historical
+      ? []
+      : (store?.globalVersions(period, x.p) || []).slice().sort((a, b) => a.rule.order - b.rule.order);
+    if (new Set(globals.map((rec) => rec.rule.order)).size !== globals.length)
+      reason ||= '适用全局规则的执行顺序重复';
+    for (const rec of globals) {
+      if (reason) {
+        rules.push({
+          name: rec.name,
+          subject: '总绩效',
+          version: rec.version,
+          order: rec.rule.order,
+          status: 'blocked',
+          reason: '前置计算未完成：' + reason,
+          fields: (rec.rule.fields || []).map((f) => ({ field: f, value: values[f.key] ?? null })),
+        });
+        continue;
+      }
+      const out = evaluate(rec, { coefficient, amount }, '总绩效');
+      if (!['applied', 'skipped'].includes(out.status)) {
+        reason = out.reason || '全局规则未完成';
+        continue;
+      }
+      const hit = out.trace?.find((t) => t.matched),
+        audit = rules[rules.length - 1];
+      if (hit && ['amount', 'subtract'].includes(hit.action)) {
+        const token =
+          'rule-confirm:' +
+          JSON.stringify([
+            rec.id,
+            rec.version,
+            hit.branchId,
+            hit.action,
+            hit.operand,
+            audit.fields.map((v) => v.value),
+          ]);
+        audit.task = {
+          id: token,
+          name: rec.name,
+          category: penalty,
+          unit: hit.action === 'amount' ? '元' : '系数',
+          condition: hit.label,
+          adjustValue: hit.operand,
+        };
+        const confirmed = x.r.manual[token];
+        if (!confirmed) {
+          reason = '待' + owner(x.p) + '确认规则扣罚';
+          audit.status = 'pendingApproval';
+          audit.reason = reason;
+          audit.after = audit.before;
+          continue;
+        }
+        audit.reason = confirmed.by + '：' + confirmed.why;
+        if (!confirmed.apply) {
+          audit.status = 'declined';
+          audit.after = audit.before;
+          continue;
+        }
+      }
+      coefficient = out.coefficient;
+      amount = out.amount;
+    }
     return {
-      value: reason ? null : Math.max(total, minimum ?? -Infinity) - debit,
+      rules,
+      value: reason ? null : coefficient,
       reason,
       total,
       debit,
@@ -184,7 +292,15 @@
   }
   const lookup = (c, id, i) => {
     const x = byId(c, id);
-    return x && { x, m: x.pl.metrics[i] };
+    return (
+      x && {
+        x,
+        m:
+          typeof i === 'string' && i.startsWith('rule-confirm:')
+            ? calc(x).rules?.find((r) => r.task?.id === i)?.task
+            : x.pl.metrics[i],
+      }
+    );
   };
   function manual(c, id, i) {
     const q = lookup(c, id, i);
@@ -361,6 +477,7 @@
           z.batch = f.trace.trim();
           z.state = '已同步';
           x.r.state = '待月结';
+          delete x.r.calculationSnapshot;
           delete x.r.confirmed;
           delete x.r.published;
         }
@@ -419,6 +536,7 @@
       label,
       () => {
         if (!eligible()) return '当前状态不允许此操作';
+        if (k === 'settlement') x.r.calculationSnapshot = copy(calc(x));
         x.r.state = to;
         if (k === 'publish') x.r.published = now();
         save(c, x, label);
@@ -472,6 +590,7 @@
         a.done = now();
         if (f.kind === '退回重新核对') {
           x.r.state = '待月结';
+          delete x.r.calculationSnapshot;
           delete x.r.confirmed;
           delete x.r.published;
         }
@@ -505,9 +624,11 @@
         [base, behavior].includes(m.category) ? fmt(m.weight) + '%' : '—',
         e(
           m.category === base
-            ? m.algorithm === '达成率'
-              ? '达成率 · 目标 ' + fmt(m.target)
-              : m.algorithm + ' · ' + (m.bands || '')
+            ? usesRule(m)
+              ? '自定义指标规则'
+              : m.algorithm === '达成率'
+                ? '达成率 · 目标 ' + fmt(m.target)
+                : m.algorithm + ' · ' + (m.bands || '')
             : m.category === behavior
               ? `人工评分 · 满分 ${fmt(m.manualScore?.max)}`
               : m.condition,
@@ -518,7 +639,7 @@
         e(x.r.manual[m.id] ? [x.r.manual[m.id].why, x.r.manual[m.id].by].filter(Boolean).join(' · ') : '—'),
         ...(withFix
           ? [
-              m.category === base && canFix(c) && x.r.state !== '已归档'
+              m.category === base && !usesRule(m) && canFix(c) && x.r.state !== '已归档'
                 ? !finite(x.r.values[m.id])
                   ? c.role === '后台HRBP'
                     ? btn('first', i, '首次取数', !active(c, 'data'))
@@ -538,6 +659,45 @@
       ]),
     );
   }
+  function ruleDetail(c, x, a, mode) {
+    if (!a.rules?.length) return '';
+    const labels = {
+      pendingApproval: '待确认扣罚',
+      declined: '已确认不适用',
+      applied: '已应用',
+      skipped: '未命中，已跳过',
+      unmatched: '未命中，待核对',
+      blocked: '待前置结果',
+      missing: '缺少字段',
+      invalid: '规则无效',
+      error: '计算异常',
+    };
+    return (
+      '<h3>规则执行明细</h3>' +
+      table(
+        ['作用对象', '规则 / 版本', '顺序', '结果', '命中分支 / 依据', '执行前 → 后（系数）'],
+        a.rules.map((r) => [
+          e(r.subject),
+          e(`${r.name} · V${r.version}`),
+          e(r.order),
+          e(labels[r.status] || r.status),
+          e(
+            [
+              r.branch,
+              r.reason,
+              ...(r.trace || [])
+                .filter((t) => typeof t.matched === 'boolean')
+                .map((t) => `${t.label}：${t.matched ? '满足' : '不满足'}`),
+            ]
+              .filter(Boolean)
+              .join('；'),
+          ),
+          e(fmt(r.before?.coefficient) + ' → ' + fmt(r.after?.coefficient)),
+        ]),
+      ) +
+      (window.PerfRuleFactsUI?.panel(c, x, mode, a.rules) || '')
+    );
+  }
   function detail(c, id, mode) {
     const x = byId(c, id);
     if (!x) return;
@@ -554,7 +714,8 @@
           a.reason ||
             `基础绩效与行为评价加权 ${fmt(a.total)}${a.minimum != null ? '，保护下限 ' + fmt(a.minimum) : ''}，扣减系数 ${fmt(a.debit)}。`,
         ) +
-        metricTable(c, x, mode === 'tracking');
+        metricTable(c, x, mode === 'tracking') +
+        ruleDetail(c, x, a, mode);
     } else content += note('本期结果尚未发布。');
     if (show && x.r.changes.length) {
       content +=
@@ -619,6 +780,7 @@
         d
           .querySelectorAll('[data-pr-' + act + ']')
           .forEach((el) => (el.onclick = () => fn(el.getAttribute('data-pr-' + act))));
+      window.PerfRuleFactsUI?.bind(c, d, x, mode, a.rules || [], () => detail(c, id, mode));
       bind('first', (i) => initial(c, id, +i));
       bind('req', (i) => request(c, id, +i));
       bind('receipt', (i) => receipt(c, id, +i));
@@ -685,6 +847,10 @@
               (c.role === '后台HRBP' || canTask(c, x, y.m)),
           ),
       );
+    for (const x of records(c).filter((z) => z.pl))
+      for (const r of calc(x).rules || [])
+        if (r.task && (c.role === '后台HRBP' || canTask(c, x, r.task)))
+          rows.push({ ...x, m: r.task, i: r.task.id });
     const f = filtered(c, 'tasks', rows, [
       ['cat', '项目分类', (x) => x.m.category],
       ['state', '办理状态', (x) => (x.r.manual[x.m.id] ? '已确认' : '待确认')],
@@ -739,6 +905,7 @@
     const permitted = () =>
       c.role === '后台HRBP' &&
       m.category === base &&
+      !usesRule(m) &&
       !finite(x.r.values[m.id]) &&
       !locked(x) &&
       active(c, 'data');
@@ -943,7 +1110,11 @@
       const xs = records(c).filter((x) => x.pl);
       return {
         pendingTasks: xs.reduce(
-          (n, x) => n + x.pl.metrics.filter((m) => canTask(c, x, m) && !x.r.manual[m.id]).length,
+          (n, x) =>
+            n +
+            [...x.pl.metrics, ...(calc(x).rules || []).map((z) => z.task).filter(Boolean)].filter(
+              (m) => canTask(c, x, m) && !x.r.manual[m.id],
+            ).length,
           0,
         ),
         released: xs.filter((x) => ['已发布', '已归档'].includes(x.r.state)).length,
