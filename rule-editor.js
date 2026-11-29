@@ -1,8 +1,7 @@
 /* Field-driven performance rules. Forms create a typed expression tree; business users never edit code. */
 (() => {
   'use strict';
-  const api = (window.PerfRuleEditor = {}),
-    pages = (window.PerfAdminPages ||= {});
+  const api = (window.PerfRuleEditor = {});
   const h = (v) =>
     String(v ?? '').replace(
       /[&<>"']/g,
@@ -787,7 +786,6 @@
     });
   }
   const ui = {
-    tab: 'rules',
     q: '',
     fieldq: '',
     fieldtype: '',
@@ -1271,8 +1269,7 @@
     if (act === 'field-view' && f) return fieldDetail(c, f);
     if (act === 'field-edit' && f) return fieldEdit(c, f);
     if (act === 'field-add') return fieldEdit(c);
-    if (act === 'tab') ui.tab = key;
-    else if (act === 'field-reset')
+    if (act === 'field-reset')
       Object.assign(ui, { fieldq: '', fieldtype: '', fieldavailability: '', fieldpage: 1 });
     else if (act === 'rule-reset') Object.assign(ui, { q: '', status: '', rulepage: 1 });
     else if (/^(fieldpage|rulepage)-(prev|next)$/.test(act)) {
@@ -1286,25 +1283,7 @@
     else return;
     c.refresh();
   }
-  function rulePage(c) {
-    const tabs =
-      '<nav class="re-tabs" aria-label="规则管理分类">' +
-      [
-        ['rules', '规则配置'],
-        ['fields', '业务字段'],
-      ]
-        .map(
-          ([k, n]) =>
-            '<button type="button" data-re-click="tab" data-re-i="' +
-            k +
-            '" aria-current="' +
-            (ui.tab === k ? 'page' : 'false') +
-            '">' +
-            n +
-            '</button>',
-        )
-        .join('') +
-      '</nav>';
+  function configurationPanel(c) {
     c.on('[data-re-click]', 'click', (_, b) => handle(c, b.dataset.reClick, b.dataset.reI));
     c.on('[data-re-ff]', 'submit', (ev, f) => {
       ev.preventDefault();
@@ -1321,17 +1300,11 @@
       ui.rulepage = 1;
       c.refresh();
     });
-    return tabs + (ui.tab === 'fields' ? fieldPanel(c) : libraryPanel(c));
+    return c.libraryTab === 'fields' ? fieldPanel(c) : libraryPanel(c);
   }
   Object.assign(api, {
     open: editor,
-    page: rulePage,
+    libraryPanel: configurationPanel,
     history,
-    fields(c) {
-      ui.tab = 'fields';
-      if (c.go) c.go('rules');
-      else c.refresh();
-    },
   });
-  pages.rules = rulePage;
 })();

@@ -794,6 +794,31 @@
     );
   const pages = (window.PerfAdminPages ||= {});
   pages.library = (c) => {
+    const tabs = [
+      ['metrics', '指标列表'],
+      ['rules', '计分规则'],
+      ['fields', '业务字段'],
+    ];
+    const active = c.libraryTab || 'metrics';
+    const storage =
+      active === 'metrics'
+        ? ''
+        : '<small class="pa-library-storage">保存位置 · ' + e(window.PerfRuleStore.mode()) + '</small>';
+    const navigation =
+      '<nav class="pa-library-tabs" aria-label="指标库分类">' +
+      tabs
+        .map(([key, label]) => {
+          const url = '#performance/library' + (key === 'metrics' ? '' : '?tab=' + key);
+          return (
+            '<a href="' + url + '"' + (key === active ? ' aria-current="page"' : '') + '>' + label + '</a>'
+          );
+        })
+        .join('') +
+      storage +
+      '</nav>';
+    return navigation + (active === 'metrics' ? metricList(c) : window.PerfRuleEditor.libraryPanel(c));
+  };
+  function metricList(c) {
     const s = ui.library,
       ms = c.db.metrics.map((m) => resolveMetric(m, c.month)),
       jobs = window.PerfMetricBindings.jobs(c, s.filters.biz),
@@ -926,7 +951,7 @@
         actions,
       )
     );
-  };
+  }
   function scoped(c, p) {
     const ids = new Set(c.visiblePeople.map((x) => x.id));
     return (p.people || []).filter((x) => ids.has(x.id));

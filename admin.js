@@ -6,7 +6,6 @@
   const menus = {
     home: '工作台',
     library: '指标库',
-    rules: '规则与字段配置',
     plans: '岗位方案与下发',
     tracking: '绩效过程跟踪',
     tasks: '综合评价与扣罚',
@@ -15,7 +14,7 @@
     mine: '我的绩效',
   };
   const scopes = {
-    后台HRBP: ['home', 'library', 'rules', 'plans', 'tracking', 'tasks', 'results', 'calendar'],
+    后台HRBP: ['home', 'library', 'plans', 'tracking', 'tasks', 'results', 'calendar'],
     后台业务老师: ['home', 'tracking', 'tasks', 'results'],
     区域总: ['home', 'plans', 'tracking', 'tasks', 'results'],
     '1+N店长': ['home', 'plans', 'tracking', 'results'],
@@ -31,6 +30,7 @@
     '1+N店长': '1+N店长',
   };
   const aliases = {
+    rules: 'library',
     jobs: 'plans',
     config: 'plans',
     release: 'plans',
@@ -59,6 +59,7 @@
     tabRole: '',
     tabs: [],
     view: 'home',
+    libraryTab: 'metrics',
     root: null,
     options: null,
     dialog: null,
@@ -72,6 +73,10 @@
     );
   const permitted = (page) => scopes[session.role]?.includes(page);
   const pathname = (page) => (page === 'home' ? 'home' : 'performance/' + (page === 'plans' ? 'jobs' : page));
+  const workspacePath = (page) =>
+    page === 'library' && session.libraryTab !== 'metrics'
+      ? pathname(page) + '?tab=' + session.libraryTab
+      : pathname(page);
   function readSession(key) {
     try {
       return sessionStorage.getItem(key) || '';
@@ -238,7 +243,7 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   function go(page) {
-    const next = pathname(permitted(page) ? page : 'home');
+    const next = workspacePath(permitted(page) ? page : 'home');
     if (location.hash === '#' + next) refresh();
     else location.hash = next;
   }
@@ -334,8 +339,7 @@
     '1线员工': '沈安 · 产品专家',
   };
   const mainActions = {
-    library: '维护指标与计分规则',
-    rules: '配置指标、全局规则及业务字段',
+    library: '维护指标、计分规则和业务字段',
     plans: '查看岗位方案与下发记录',
     tracking: '查看业务值和达成情况',
     tasks: '办理综合评价与扣罚',
@@ -442,7 +446,7 @@
       .map(
         (key) =>
           '<span class="pa-tab-pair"><a href="#' +
-          pathname(key) +
+          workspacePath(key) +
           '"' +
           (key === active ? ' aria-current="page"' : '') +
           '>' +
@@ -488,7 +492,7 @@
       '</nav><div class="pa-body"><header class="pa-pagehead"><h1>' +
       menus[active] +
       '</h1>' +
-      (active === 'library' ? '' : month) +
+      (active === 'library' && ctx.libraryTab === 'metrics' ? '' : month) +
       '</header>' +
       content +
       '</div></main></div>'
@@ -512,6 +516,7 @@
       db,
       month,
       role,
+      libraryTab: session.libraryTab,
       root,
       people,
       visiblePeople,
@@ -537,13 +542,12 @@
     const waiting =
       config &&
       !config.ready() &&
-      ['rules', 'results', 'tasks', 'mine', 'tracking', 'plans', 'library', 'home'].includes(page);
+      ['results', 'tasks', 'mine', 'tracking', 'plans', 'library', 'home'].includes(page);
     const contents = waiting
       ? '<section class="pa-card"><p role="status">' +
         esc(config.error() || '正在读取规则数据库…') +
         '</p><button type="button" data-reconnect>重新连接</button></section>'
-      : (page === 'rules' && config ? '<p class="pa-note">保存位置 · ' + esc(config.mode()) + '</p>' : '') +
-        pages[page](ctx);
+      : pages[page](ctx);
     root.innerHTML = shell(ctx, contents);
     root
       .querySelector('[data-reconnect]')
@@ -588,18 +592,18 @@
     close(false);
     session.root = root;
     session.options = options;
-    const [group, sub] = raw.split('?')[0].split('/');
+    const [path, query] = raw.split('?');
+    const [group, sub] = path.split('/');
+    const params = new URLSearchParams(query);
     if (!session.role) {
       const saved = readSession('performance.admin.role');
       session.role = roles.includes(saved) ? saved : previousRoles[options.persona] || '后台HRBP';
       const priorMonth = readSession('performance.admin.month');
       if (/^\d{4}-(0[1-9]|1[0-2])$/.test(priorMonth)) session.month = priorMonth;
     }
-    session.showSalesCatalog =
-      sub === 'library' && new URLSearchParams(raw.split('?')[1] || '').get('source') === 'sales';
-    session.showMetricExample =
-      sub === 'library' && new URLSearchParams(raw.split('?')[1] || '').get('example') === 'sales';
-    const linkedMonth = new URLSearchParams(raw.split('?')[1] || '').get('month');
+    session.showSalesCatalog = sub === 'library' && params.get('source') === 'sales';
+    session.showMetricExample = sub === 'library' && params.get('example') === 'sales';
+    const linkedMonth = params.get('month');
     if (/^\d{4}-(0[1-9]|1[0-2])$/.test(linkedMonth || '')) {
       session.month = linkedMonth;
       setSession('performance.admin.month', linkedMonth);
@@ -624,12 +628,20 @@
           : 'home';
     if (!permitted(page)) page = session.role === '1线员工' ? 'mine' : 'home';
     session.view = page;
+    if (page === 'library') {
+      const tab = params.get('tab') || (sub === 'rules' ? 'rules' : 'metrics');
+      session.libraryTab =
+        !session.showMetricExample && !session.showSalesCatalog && ['rules', 'fields'].includes(tab)
+          ? tab
+          : 'metrics';
+    }
     if (session.tabRole !== session.role) {
       session.tabs = ['home'];
       session.tabRole = session.role;
     }
     if (!session.tabs.includes(page)) session.tabs.push(page);
-    if (location.hash !== '#' + pathname(page)) history.replaceState(null, '', '#' + pathname(page));
+    const hash = '#' + workspacePath(page);
+    if (location.hash !== hash) history.replaceState(null, '', hash);
     refresh();
     window.scrollTo(0, 0);
   }
