@@ -44,7 +44,7 @@
   }
   function actions(c, x, mode, row) {
     const { f, subject, fact, change } = row;
-    if (mode !== 'tracking' || x.r.state === '已归档' || f.system || !subject || c.role === '1线员工')
+    if (mode !== 'tracking' || x.r.state === '已归档' || f.system || !subject || ['1线员工', '小区'].includes(c.role))
       return [];
     const hr = c.role === '后台HRBP';
     if (change)

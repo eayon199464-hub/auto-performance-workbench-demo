@@ -957,6 +957,7 @@
     return (p.people || []).filter((x) => ids.has(x.id));
   }
   function planDetail(c, p) {
+    if (!p) return;
     const data = p.metrics
       .map((m) =>
         row([
@@ -1291,7 +1292,7 @@
     c.on('[data-p-all]', 'change', (_, el) =>
       c.root.querySelectorAll('[data-p-check]').forEach((n) => (n.checked = el.checked)),
     );
-    c.on('[data-p-export]', 'click', () =>
+    if (c.role !== '小区') c.on('[data-p-export]', 'click', () =>
       c.csv(
         '岗位方案-' + c.month,
         ['月份', '方案', '岗位', '组织', '人数', '状态'],
@@ -1311,7 +1312,7 @@
       controls =
         (canEdit ? button('p-new', '＋ 新建方案', 'pa-primary') : '') +
         (canRelease ? button('p-batch', '批量下发', '') : '') +
-        button('p-export', '导出', '');
+        (c.role === '小区' ? '' : button('p-export', '导出', ''));
     let t = table(
       [
         ...(canRelease ? ['选择'] : []),

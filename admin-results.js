@@ -47,7 +47,7 @@
                       ? 0
                       : Math.round((+m.target || 50) * (n === 11 ? 1.22 : 0.94 + (n % 8) * 0.05));
               }
-            if (p.id === 'E011') {
+            if (p.id === 'E011' || p.id === 'E004') {
               for (const m of pl.metrics) {
                 if (m.category === behavior)
                   r.manual[m.id] = {
@@ -315,7 +315,7 @@
       c.close();
       c.refresh();
     },
-    canFix = (c) => ['后台HRBP', '后台业务老师', '区域总', '1+N店长', '小区'].includes(c.role),
+    canFix = (c) => ['后台HRBP', '后台业务老师', '区域总', '1+N店长'].includes(c.role),
     canTask = (c, x, m) =>
       (c.role === owner(x.p) && [behavior, penalty].includes(m.category)) ||
       (m.category === floor && c.role === '后台HRBP');
@@ -564,6 +564,15 @@
     publish: ['已核对', '已发布', '发布结果'],
     archive: ['已发布', '已归档', '归档结果'],
   };
+  function archiveWait(c, x) {
+    const regional = x.p.scope === '区域中台';
+    if (c.hasEnded('appeal') || (regional && x.r.confirmed)) return '';
+    if (regional) return '待本人确认结果，或申诉期结束后归档。';
+    const end = c.db.periods?.[c.month]?.appeal?.end;
+    return end
+      ? '申诉期尚未结束，截止时间为 ' + end.replace('T', ' ') + '。'
+      : '请先在考核时间配置中设置本月员工申诉的截止时间。';
+  }
   function stageAction(c, x, k) {
     const [from, to, label] = stages[k];
     const eligible = () =>
@@ -572,7 +581,7 @@
       x.r.state === from &&
       !pending(x) &&
       calc(x).value != null &&
-      (k !== 'archive' || x.r.confirmed || c.hasEnded?.('appeal'));
+      (k !== 'archive' || !archiveWait(c, x));
     if (!eligible()) return;
     form(
       c,
@@ -594,7 +603,6 @@
       c.role === '1线员工' &&
       x.p.id === 'E011' &&
       x.r.state === '已发布' &&
-      !x.r.confirmed &&
       active(c, 'appeal') &&
       !x.r.appeals.some((a) => a.state === '待处理');
     if (!mine()) return;
@@ -764,7 +772,7 @@
     if (!x) return;
     const a = calc(x),
       s = x.r.state,
-      own = mode === 'mine' && c.role === '1线员工',
+      own = c.role === '1线员工' || c.role === '小区',
       show = !own || ['已发布', '已归档'].includes(s),
       manage = mode === 'results' && c.role === '后台HRBP';
     let content = note(`${c.month} · ${x.p.org} · ${x.p.job} · ${x.pl.title}`);
@@ -777,7 +785,10 @@
         ) +
         metricTable(c, x, mode === 'tracking') +
         ruleDetail(c, x, a, mode);
-    } else content += note('本期结果尚未发布。');
+    } else {
+      content += note('本期结果尚未发布。');
+      if (c.role === '小区' && mode === 'tracking') content += metricTable(c, x);
+    }
     if (show && x.r.changes.length) {
       content +=
         '<h3>业务值更正记录</h3>' +
@@ -817,22 +828,18 @@
     if (manage && s !== '已归档') {
       const k = Object.keys(stages).find((k) => stages[k][0] === s);
       if (k) {
+        const waiting = k === 'archive' ? archiveWait(c, x) : '';
         content +=
           note(
             pending(x)
               ? '尚有未结束的申诉或业务值更正。'
-              : k === 'archive' && !x.r.confirmed && !c.hasEnded?.('appeal')
-                ? '待员工确认，或已配置的申诉期结束且无未决事项后归档。'
-                : '办理时间：' + c.windowText(k),
+              : waiting || '办理时间：' + c.windowText(k),
           ) +
           btn(
             'step',
             k,
             stages[k][2],
-            !active(c, k) ||
-              a.value == null ||
-              pending(x) ||
-              (k === 'archive' && !x.r.confirmed && !c.hasEnded?.('appeal')),
+            !active(c, k) || a.value == null || pending(x) || Boolean(waiting),
           );
       }
     }
@@ -959,8 +966,9 @@
     );
   }
   function results(c) {
+    const personal = c.role === '小区';
     const raw = records(c)
-        .filter((x) => x.pl)
+        .filter((x) => x.pl && (!personal || ['已发布', '已归档'].includes(x.r.state)))
         .map((x) => ({ ...x, status: x.r.state })),
       f = filtered(c, 'results', raw, [['state', '结果状态', (x) => x.status]]),
       groups = new Map();
@@ -975,10 +983,11 @@
     c.on('[data-pr-org]', 'click', (_, el) => {
       const g = gs[+el.dataset.prOrg];
       if (!g) return;
+      const regional = g.scope === '区域中台';
       c.modal(
         '人员结果 · ' + g.title,
         table(
-          ['姓名', '岗位', '绩效系数', '扣罚金额（元）', '办理状态', '员工确认', '操作'],
+          ['姓名', '岗位', '绩效系数', '扣罚金额（元）', '办理状态', ...(regional ? ['员工确认'] : []), '操作'],
           g.xs.map((x) => {
             const a = calc(x);
             return [
@@ -987,7 +996,7 @@
               fmt(a.value),
               fmt(a.amount),
               e(x.r.state),
-              e(x.r.confirmed ? '已确认' : '—'),
+              ...(regional ? [e(x.r.confirmed ? '已确认' : '—')] : []),
               btn('person', x.p.id, '查看明细'),
             ];
           }),
@@ -1041,6 +1050,22 @@
         x.r.state,
       ];
     });
+    const personColumns = [
+      '考核月份', '层级', '区域 / 门店', '工号', '姓名', '岗位', '最终绩效系数', '扣罚金额（元）', '办理状态',
+    ];
+    const exportButton = exports(c, '绩效结果', personColumns, out);
+    if (personal) {
+      bindDetails(c, 'results');
+      return f.box + card(
+        '本人绩效结果',
+        table(
+          [...personColumns, '操作'],
+          out.map((row, i) => [...row.map(e), btn('detail', f.data[i].p.id, '查看绩效明细')]),
+          '暂无符合条件的已发布绩效结果',
+        ),
+        exportButton,
+      );
+    }
     return (
       f.box +
       card(
@@ -1050,22 +1075,7 @@
             [...hs, '操作'],
             rows.map((row, i) => [...row.map(e), btn('org', i, '查看人员结果')]),
           ),
-        exports(
-          c,
-          '绩效结果',
-          [
-            '考核月份',
-            '层级',
-            '区域 / 门店',
-            '工号',
-            '姓名',
-            '岗位',
-            '最终绩效系数',
-            '扣罚金额（元）',
-            '办理状态',
-          ],
-          out,
-        ),
+        exportButton,
       )
     );
   }
@@ -1082,26 +1092,6 @@
       save(c, x, '本人确认岗位方案');
     });
     c.on('[data-pr-appeal]', 'click', () => appeal(c, x));
-    c.on('[data-pr-accept]', 'click', () => {
-      const ready = () =>
-        c.role === '1线员工' &&
-        r.state === '已发布' &&
-        !pending(x) &&
-        !r.confirmed &&
-        active(c, 'resultConfirm');
-      if (!ready()) return;
-      form(
-        c,
-        '确认本人结果',
-        note(`请核对 ${c.month} 绩效系数 ${fmt(calc(x).value)} 及各项明细。确认后本期结果可办理归档。`),
-        '确认无异议',
-        () => {
-          if (!ready()) return '当前不能确认';
-          r.confirmed = now();
-          save(c, x, '本人确认绩效结果');
-        },
-      );
-    });
     bindDetails(c, 'mine');
     return (
       card(
@@ -1122,8 +1112,8 @@
         '我的绩效结果',
         show
           ? `<div class="pa-stats"><div class="pa-stat"><strong>${fmt(calc(x).value)}</strong><span>最终绩效系数</span></div><div class="pa-stat"><strong>${fmt(calc(x).amount)}</strong><span>扣罚金额（元）</span></div></div>` +
-              note(r.confirmed ? '本人已确认 · ' + r.confirmed : '请核对业务值、评价分值和扣罚依据。') +
-              `<div class="pa-actions">${btn('detail', x.p.id, '查看绩效明细')}${r.state === '已发布' && !r.confirmed ? btn('appeal', '', '提交申诉', !active(c, 'appeal') || r.appeals.some((z) => z.state === '待处理')) + btn('accept', '', '确认结果', !active(c, 'resultConfirm') || pending(x)) : ''}</div>`
+              note(r.state === '已发布' ? '有异议可在申诉期内提交，无异议无需操作。' : '本期结果已归档，可查看绩效明细。') +
+              `<div class="pa-actions">${btn('detail', x.p.id, '查看绩效明细')}${r.state === '已发布' ? btn('appeal', '', '提交申诉', !active(c, 'appeal') || r.appeals.some((z) => z.state === '待处理')) : ''}</div>`
           : note('本期绩效结果尚未发布。'),
       ) +
       (r.appeals.length

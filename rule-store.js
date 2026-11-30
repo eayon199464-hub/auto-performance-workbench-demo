@@ -70,7 +70,7 @@
     const requesting = kind === 'facts' && data.phase === 'request';
     if (
       ctx?.role !== '后台HRBP' &&
-      !(requesting && ['后台业务老师', '区域总', '1+N店长', '小区'].includes(ctx?.role))
+      !(requesting && ['后台业务老师', '区域总', '1+N店长'].includes(ctx?.role))
     )
       throw Error('当前角色无此办理权限');
     if (!ready) throw Error(error || '正在连接规则服务，请稍后重试');

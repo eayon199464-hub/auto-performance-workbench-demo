@@ -18,7 +18,7 @@
     后台业务老师: ['home', 'tracking', 'tasks', 'results'],
     区域总: ['home', 'plans', 'tracking', 'tasks', 'results'],
     '1+N店长': ['home', 'plans', 'tracking', 'results'],
-    小区: ['home', 'tracking', 'results'],
+    小区: ['home', 'plans', 'tracking', 'results'],
     '1线员工': ['home', 'mine'],
   };
   const previousRoles = {
@@ -28,6 +28,7 @@
     '一线销售 · 沈安': '1线员工',
     区域总: '区域总',
     '1+N店长': '1+N店长',
+    小区: '小区',
   };
   const aliases = {
     rules: 'library',
@@ -46,7 +47,7 @@
     evaluation: '综合评价与扣罚确认',
     appeal: '员工申诉',
     appealReview: '申诉处理',
-    resultConfirm: '员工确认结果',
+    resultConfirm: '区域绩效员工确认结果',
     correction: 'VHOME 更正申请',
     settlement: '月结核对',
     publish: '结果发布',
@@ -144,15 +145,17 @@
   function visible(person) {
     switch (session.role) {
       case '区域总':
-        return person.org === '华东大区';
-      case '小区':
-        return person.district === '华东一区';
+        return person.org === scopeNames['区域总'];
       case '1+N店长':
-        return person.store === '华东大区 · 示范一店';
+        return person.store === scopeNames['1+N店长'];
+      case '小区':
       case '1线员工':
-        return person.id === 'E011';
-      default:
+        return Boolean(person.id) && person.id === window.PFIdentity?.employeeId();
+      case '后台HRBP':
+      case '后台业务老师':
         return true;
+      default:
+        return false;
     }
   }
   function changeMonth(value) {
@@ -335,7 +338,7 @@
     后台业务老师: '总部 · 业务管理',
     区域总: '华东大区',
     '1+N店长': '华东大区 · 示范一店',
-    小区: '华东一区',
+    小区: '仅本人',
     '1线员工': '沈安 · 产品专家',
   };
   const mainActions = {
@@ -392,7 +395,9 @@
         )
         .join('') +
       '</div><section class="pa-card"><div class="pa-toolbar"><h2 class="pa-title">绩效办理</h2><span class="pa-subtle">' +
-      esc(scopeNames[ctx.role]) +
+      esc(ctx.role === '小区' && ctx.visiblePeople.length
+        ? ctx.visiblePeople[0].name + ' · ' + ctx.visiblePeople[0].id + ' · 仅本人'
+        : scopeNames[ctx.role]) +
       '</span></div><div class="pa-scroll"><table class="pa-table"><thead><tr><th>业务事项</th><th>办理内容</th><th>操作</th></tr></thead><tbody>' +
       actions
         .map((key) => {
@@ -405,6 +410,9 @@
                   ? '办理本区域综合评价与扣罚'
                   : '查看评价与扣罚办理进度';
           if (key === 'plans' && ctx.role === '后台HRBP') text = '配置岗位目标和权重，按人员名单下发';
+          if (ctx.role === '小区') {
+            text = { plans: '查看本人的岗位方案', tracking: '查看本人的指标完成情况', results: '查看本人已发布的绩效结果' }[key];
+          }
           return (
             '<tr><td>' +
             menus[key] +
@@ -613,10 +621,6 @@
       previousRoles[options.persona]
     ) {
       session.role = previousRoles[options.persona];
-      setSession('performance.admin.role', session.role);
-    }
-    if (group === 'employee') {
-      session.role = '1线员工';
       setSession('performance.admin.role', session.role);
     }
     options.onRole(session.role);
