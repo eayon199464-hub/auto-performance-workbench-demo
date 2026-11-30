@@ -27,7 +27,8 @@
     select = (n, vs) =>
       `<select name="${n}">${vs.map((v) => `<option value="${e(v)}">${e(v)}</option>`).join('')}</select>`,
     memo = (n) => `<textarea name="${n}" rows="3" maxlength="1500" required></textarea>`;
-  const scoped = (c) => c.visiblePeople.filter((x) => c.role !== '1线员工' || x.id === 'E011'),
+  const scoped = (c) => c.visiblePeople.filter((p) =>
+      !['小区', '1线员工'].includes(c.role) || p.id === window.PFIdentity?.employeeId()),
     records = (c) =>
       scoped(c).map((p) => {
         const pl = window.PerfPlans.forPerson(c.db, c.month, p.id);
@@ -635,7 +636,7 @@
   function appeal(c, x) {
     const mine = () =>
       c.role === '1线员工' &&
-      x.p.id === 'E011' &&
+      x.p.id === window.PFIdentity?.employeeId() &&
       x.r.state === '已发布' &&
       active(c, 'appeal') &&
       !x.r.appeals.some((a) => a.state === '待处理');
@@ -1116,34 +1117,45 @@
     );
   }
   function mine(c) {
-    if (c.role !== '1线员工') return card('我的绩效', note('请切换至员工身份。'));
-    const x = byId(c, 'E011');
-    if (!x) return card('我的绩效', note('本期尚未收到岗位方案。'));
-    const { pl, r } = x,
-      received = (pl.received || []).includes(x.p.id),
-      show = ['已发布', '已归档'].includes(r.state);
-    c.on('[data-pr-plan-receive]', 'click', () => {
-      if (c.role !== '1线员工' || received || !active(c, 'receipt')) return;
-      (pl.received ||= []).push(x.p.id);
-      save(c, x, '本人确认岗位方案');
-    });
+    if (!['小区', '1线员工'].includes(c.role)) return card('我的绩效', note('请切换至受评人身份。'));
+    const personId = window.PFIdentity?.employeeId();
+    const person = c.visiblePeople.find(p => p.id === personId);
+    if (c.planNoticeId) {
+      const linkedVersion = window.PerfPlans.versionsForPerson(c.db, c.month, personId).find(p => p.id === c.planNoticeId);
+      const body = person && linkedVersion && window.PerfPlans.personalPlanBody(c, linkedVersion.id);
+      return card(body ? linkedVersion.title + ' · V' + (linkedVersion.version || 1) : '岗位方案通知',
+        (body || note('这份方案未向本人下发或链接已失效。')) + '<a href="#performance/mine">返回我的绩效</a>');
+    }
+    if (!person) return card('我的绩效', note('当前账号未匹配到本月考核人员。'));
+    const versions = window.PerfPlans.versionsForPerson(c.db, c.month, personId);
+    const x = byId(c, personId);
+    const notifications = card(
+      '岗位方案通知',
+      table(['方案', '版本', '下发时间', '方案状态', '操作'], versions.map(plan => [
+        e(plan.title), e('V' + (plan.version || 1)), e(plan.releasedAt || '—'),
+        plan.status === '已下发' ? '当前生效' : '历史版本',
+        `<a href="#performance/mine?plan=${e(encodeURIComponent(plan.id))}">查看本版方案</a>`,
+      ]), '本月暂无岗位方案通知'),
+    );
+    if (!x) return card('我的岗位方案', note('本月暂无已下发的岗位方案。')) + notifications;
+    const { pl, r } = x;
+    const show = ['已发布', '已归档'].includes(r.state);
+    const plan = card(
+      '我的岗位方案',
+      note(`${person.name} · ${person.job} · ${person.store || person.org}`) +
+        `<h3>${e(pl.title)} · V${e(pl.version || 1)}</h3>` +
+        table(
+          ['考核项目', '类别', '权重'],
+          pl.metrics.map(m => [e(m.name), e(m.category), [base, behavior].includes(m.category) ? fmt(m.weight) + '%' : '—']),
+        ),
+    ) + notifications;
+    if (c.role === '小区') return plan + card(
+      '我的绩效结果',
+      show ? '<a href="#performance/results">查看本人绩效结果</a>' : note('本期绩效结果尚未发布。'),
+    );
     c.on('[data-pr-appeal]', 'click', () => appeal(c, x));
     bindDetails(c, 'mine');
-    return (
-      card(
-        '我的岗位方案',
-        note(`${x.p.name} · ${x.p.job} · ${x.p.store || x.p.org}`) +
-          `<h3>${e(pl.title)}</h3>` +
-          table(
-            ['考核项目', '类别', '权重'],
-            pl.metrics.map((m) => [
-              e(m.name),
-              e(m.category),
-              [base, behavior].includes(m.category) ? fmt(m.weight) + '%' : '—',
-            ]),
-          ) +
-          `<div class="pa-actions">${received ? tag('本人已确认方案') : btn('plan-receive', '', '确认收到方案', !active(c, 'receipt'))}</div>`,
-      ) +
+    return plan +
       card(
         '我的绩效结果',
         show
@@ -1160,8 +1172,7 @@
               r.appeals.map((z) => [e(z.item), tag(z.state), e(z.reply || '待处理')]),
             ),
           )
-        : '')
-    );
+        : '');
   }
   Object.assign(pages, { tracking, tasks, results, mine });
   window.PerfResultsAdmin = {

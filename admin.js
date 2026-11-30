@@ -18,7 +18,7 @@
     后台业务老师: ['home', 'tracking', 'tasks', 'results'],
     区域总: ['home', 'plans', 'tracking', 'tasks', 'results'],
     '1+N店长': ['home', 'plans', 'tracking', 'results'],
-    小区: ['home', 'plans', 'tracking', 'results'],
+    小区: ['home', 'mine', 'plans', 'tracking', 'results'],
     '1线员工': ['home', 'mine'],
   };
   const previousRoles = {
@@ -26,6 +26,8 @@
     方案配置人: '后台HRBP',
     业务老师: '后台业务老师',
     '一线销售 · 沈安': '1线员工',
+    '钣喷技师 · 宋野': '1线员工',
+    '交付服务总监 · 许澄': '1线员工',
     区域总: '区域总',
     '1+N店长': '1+N店长',
     小区: '小区',
@@ -35,6 +37,7 @@
     jobs: 'plans',
     config: 'plans',
     release: 'plans',
+    receipt: 'mine',
     overview: 'home',
     manual: 'tasks',
     settlement: 'results',
@@ -42,7 +45,6 @@
   const stages = {
     config: '方案配置',
     release: '方案下发',
-    receipt: '员工确认方案',
     data: '业务值取数',
     evaluation: '综合评价与扣罚确认',
     appeal: '员工申诉',
@@ -61,6 +63,7 @@
     tabs: [],
     view: 'home',
     libraryTab: 'metrics',
+    planNoticeId: '',
     root: null,
     options: null,
     dialog: null,
@@ -77,7 +80,9 @@
   const workspacePath = (page) =>
     page === 'library' && session.libraryTab !== 'metrics'
       ? pathname(page) + '?tab=' + session.libraryTab
-      : pathname(page);
+      : page === 'mine' && session.planNoticeId
+        ? pathname(page) + '?plan=' + encodeURIComponent(session.planNoticeId)
+        : pathname(page);
   function readSession(key) {
     try {
       return sessionStorage.getItem(key) || '';
@@ -161,6 +166,10 @@
   function changeMonth(value) {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(value)) return;
     session.month = value;
+    if (session.view === 'mine' && session.planNoticeId) {
+      session.planNoticeId = '';
+      history.replaceState(null, '', '#' + pathname('mine'));
+    }
     setSession('performance.admin.month', value);
     refresh();
   }
@@ -339,7 +348,7 @@
     区域总: '华东大区',
     '1+N店长': '华东大区 · 示范一店',
     小区: '仅本人',
-    '1线员工': '沈安 · 产品专家',
+    '1线员工': '仅本人',
   };
   const mainActions = {
     library: '维护指标、计分规则和业务字段',
@@ -361,22 +370,18 @@
     );
     const work = window.PerfResultsAdmin.counts(ctx);
     const released = planRows.filter((p) => p.status === '已下发');
-    const receipts = released.flatMap((p) =>
-      (p.people || [])
-        .filter((person) => ids.has(person.id))
-        .map((person) => ({ id: person.id, confirmed: (p.received || []).includes(person.id) })),
-    );
+    const personal = permitted('mine');
+    const notified = new Set(released.flatMap((p) =>
+      (p.people || []).filter((person) => ids.has(person.id)).map((person) => person.id)));
     const stats = [
-      ['应考人员', ctx.visiblePeople.length, ctx.role === '1线员工' ? 'mine' : 'tracking'],
-      ['本期岗位方案', planRows.length, 'plans'],
-      ['已下发方案', released.length, 'plans'],
+      ['应考人员', ctx.visiblePeople.length, personal ? 'mine' : 'tracking'],
+      ...(personal ? [['我的已下发方案', released.length, 'mine']] : [
+        ['本期岗位方案', planRows.length, 'plans'],
+        ['已下发方案', released.length, 'plans'],
+        ['已下发方案人数', notified.size, 'plans'],
+      ]),
       ...(['后台业务老师', '区域总'].includes(ctx.role) ? [['待我确认', work.pendingTasks, 'tasks']] : []),
-      ['已发布结果人数', work.released, ctx.role === '1线员工' ? 'mine' : 'results'],
-      [
-        '已确认方案人数',
-        new Set(receipts.filter((x) => x.confirmed).map((x) => x.id)).size,
-        ctx.role === '1线员工' ? 'mine' : 'plans',
-      ],
+      ['已发布结果人数', work.released, personal ? 'mine' : 'results'],
     ].filter(([, , key]) => permitted(key));
     const actions = scopes[ctx.role].filter((key) => key !== 'home');
     const budget = session.options.legacyHome?.(ctx.month, ctx.role) || '';
@@ -395,7 +400,7 @@
         )
         .join('') +
       '</div><section class="pa-card"><div class="pa-toolbar"><h2 class="pa-title">绩效办理</h2><span class="pa-subtle">' +
-      esc(ctx.role === '小区' && ctx.visiblePeople.length
+      esc(personal && ctx.visiblePeople.length
         ? ctx.visiblePeople[0].name + ' · ' + ctx.visiblePeople[0].id + ' · 仅本人'
         : scopeNames[ctx.role]) +
       '</span></div><div class="pa-scroll"><table class="pa-table"><thead><tr><th>业务事项</th><th>办理内容</th><th>操作</th></tr></thead><tbody>' +
@@ -411,7 +416,7 @@
                   : '查看评价与扣罚办理进度';
           if (key === 'plans' && ctx.role === '后台HRBP') text = '配置岗位目标和权重，按人员名单下发';
           if (ctx.role === '小区') {
-            text = { plans: '查看本人的岗位方案', tracking: '查看本人的指标完成情况', results: '查看本人已发布的绩效结果' }[key];
+            text = { plans: '查看本人的岗位方案', tracking: '查看本人的指标完成情况', results: '查看本人已发布的绩效结果' }[key] || text;
           }
           return (
             '<tr><td>' +
@@ -528,6 +533,7 @@
       root,
       people,
       visiblePeople,
+      planNoticeId: session.planNoticeId,
       esc,
       modal,
       close,
@@ -576,6 +582,7 @@
     root.querySelector('[data-pa-month]')?.addEventListener('change', (e) => changeMonth(e.target.value));
     root.querySelector('[data-pa-role]').addEventListener('change', (e) => {
       session.role = e.target.value;
+      session.planNoticeId = '';
       session.options.onRole(session.role);
       setSession('performance.admin.role', session.role);
       session.tabs = ['home'];
@@ -595,6 +602,22 @@
   function isAdminRoute(raw) {
     const key = raw.split(/[/?]/)[0];
     return ['', 'home', 'performance', 'employee'].includes(key);
+  }
+  function noticeMonth(planId) {
+    const employeeId = window.PFIdentity?.employeeId();
+    if (!employeeId) return '';
+    load();
+    const owns = (plan) => plan.id === planId && plan.people?.some((p) => p.id === employeeId);
+    const saved = session.db.plans?.find((plan) => owns(plan) && ['已下发', '历史版本'].includes(plan.status));
+    if (saved) return saved.month;
+    // Older notifications can point to a month that has not yet been opened in the current workspace.
+    try {
+      const legacy = JSON.parse(localStorage.getItem('autoops.performance.flow.11') || '{}');
+      const issued = legacy.plans?.find((p) => owns(p) && p.stage === 'active' && !session.db.planMonths?.[p.month]);
+      return issued?.month || '';
+    } catch {
+      return '';
+    }
   }
   function mount(root, raw, options) {
     close(false);
@@ -632,6 +655,14 @@
           : 'home';
     if (!permitted(page)) page = session.role === '1线员工' ? 'mine' : 'home';
     session.view = page;
+    session.planNoticeId = page === 'mine' ? params.get('plan') || '' : '';
+    if (session.planNoticeId) {
+      const month = noticeMonth(session.planNoticeId);
+      if (month && /^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+        session.month = month;
+        setSession('performance.admin.month', month);
+      }
+    }
     if (page === 'library') {
       const tab = params.get('tab') || (sub === 'rules' ? 'rules' : 'metrics');
       session.libraryTab =

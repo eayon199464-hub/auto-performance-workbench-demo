@@ -3,11 +3,14 @@
   'use strict';
   const api = (window.PerfPlans = {});
   // db.metrics[]: id,name,category,biz,scope,jobs[],definition,source,algorithm,target,bands,manualScore:{min,max,base,criteria}.
-  // db.plans[]: id,title,month,biz,org,scope,job,status ('草稿'|'已下发'),people:[{id,name}], metrics:[{...snapshot,weight}],releasedAt,received:[employeeId].
+  // Published plan versions carry the notification recipients in people and its time in releasedAt.
   api.forPerson = (db, month, personId) =>
     (db.plans || []).find(
-      (p) => p.status === '已下发' && p.month === month && p.people.some((x) => x.id === personId),
+      (p) => p.status === '已下发' && p.month === month && p.people?.some((x) => x.id === personId),
     );
+  api.versionsForPerson = (db, month, personId) =>
+    (db.plans || []).filter((p) => p.month === month && ['已下发', '历史版本'].includes(p.status) &&
+      p.people?.some((x) => x.id === personId)).sort((a, b) => (b.version || 1) - (a.version || 1));
   const C = ['基础绩效', '保护机制', '扣罚项', '行为评价'],
     A = ['达成率', '区间取值', '全量阶梯', '分段累进'],
     un = '通用',
@@ -459,11 +462,12 @@
           }),
         );
       }
+      const imported = clone(p);
+      delete imported.received;
       db.plans.push({
-        ...clone(p),
+        ...imported,
         status: p.stage === 'active' ? '已下发' : '草稿',
         metrics,
-        received: p.received || [],
         version: p.version || 1,
       });
     }
@@ -499,7 +503,6 @@
           status: active ? '已下发' : '草稿',
           metrics,
           people: rows.map(({ id, name }) => ({ id, name })),
-          received: [],
           version: 1,
           releasedAt: active ? '演示初始下发' : '',
           createdBy: '后台HRBP',
@@ -993,8 +996,7 @@
   function protectionSummary(m) {
     return window.PerfRuleEditor.protectionRows(m.protection).slice(1).map(pair => pair.join('：')).join('；');
   }
-  function planDetail(c, p) {
-    if (!p) return;
+  function planBody(c, p) {
     const data = p.metrics
       .map((m) =>
         row([
@@ -1013,22 +1015,28 @@
         ]),
       )
       .join('');
-    c.modal(
-      p.title,
-      `<p class="pa-note">${e([p.month, p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${table(['指标', '分类', '权重', '计分口径'], data)}<h3>接收与确认</h3>${table(
-        ['人员', '人员编号', '状态'],
+    return `<p class="pa-note">${e([p.month, p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${table(['指标', '分类', '权重', '计分口径'], data)}<h3>下发记录</h3>${table(
+        ['接收人员', '人员编号', '下发状态'],
         scoped(c, p)
           .map((x) =>
             row([
               e(x.name),
               e(x.id),
-              p.received?.includes(x.id) ? '已确认' : p.status === '草稿' ? '待下发' : '待确认',
+              p.status === '草稿' ? '待下发' : '已下发',
             ]),
           )
           .join(''),
-      )}<p class="pa-note">下发时间：${e(p.releasedAt || '—')}</p>`,
-    );
+      )}<p class="pa-note">下发时间：${e(p.releasedAt || '—')}</p>`;
   }
+  function planDetail(c, p) {
+    if (p) c.modal(p.title, planBody(c, p));
+  }
+  api.personalPlanBody = (c, planId) => {
+    const personId = window.PFIdentity?.employeeId();
+    if (!['小区', '1线员工'].includes(c.role) || !c.visiblePeople.some(p => p.id === personId)) return '';
+    const plan = api.versionsForPerson(c.db, c.month, personId).find(p => p.id === planId);
+    return plan ? planBody(c, plan) : '';
+  };
   function editPlan(c, orig) {
     if (!allowed(c, 'config')) return;
     const eligible = c.people,
@@ -1202,7 +1210,6 @@
                 .filter((p) => list.includes(p.id))
                 .map(({ id, name }) => ({ id, name })),
               metrics: clone(items),
-              received: [],
               updatedAt: now(),
               createdBy: c.role,
             };
@@ -1276,7 +1283,7 @@
     const errs = errors();
     c.modal(
       '方案下发预览',
-      `${table(['方案', '组织 / 岗位', '接收人员', '校验'], plans.map((p, i) => row([e(p.title) + ' · V' + e(p.version), e(p.org) + ' / ' + e(p.job), e(p.people.map((x) => x.name).join('、')), e(errs[i] || '可下发')])).join(''))}<p class="pa-note">下发后，接收人员按本版本查看指标和评分口径。修订版将替换原生效版本。</p><p role="alert" class="pa-error"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button data-confirm-release class="pa-primary" ${errs.some(Boolean) ? 'disabled' : ''}>确认下发（${plans.length} 个方案）</button></footer>`,
+      `${table(['方案', '组织 / 岗位', '接收人员', '校验'], plans.map((p, i) => row([e(p.title) + ' · V' + e(p.version), e(p.org) + ' / ' + e(p.job), e(p.people.map((x) => x.name).join('、')), e(errs[i] || '可下发')])).join(''))}<p class="pa-note">确认下发后，所选人员可在「我的绩效」查看本版本的指标和计分口径。修订版下发后生效，原版本可在「岗位方案通知」中查看。</p><p role="alert" class="pa-error"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button data-confirm-release class="pa-primary" ${errs.some(Boolean) ? 'disabled' : ''}>确认下发（${plans.length} 个方案）</button></footer>`,
       (d) => {
         d.querySelector('[data-cancel]').onclick = () => c.close();
         d.querySelector('[data-confirm-release]').onclick = () => {
@@ -1290,12 +1297,12 @@
               const prior = c.db.plans.find((x) => x.id === p.priorId);
               if (prior) prior.status = '历史版本';
             }
-            Object.assign(p, { status: '已下发', releasedAt: now(), releasedBy: c.role, received: [] });
+            Object.assign(p, { status: '已下发', releasedAt: now(), releasedBy: c.role });
           }
           c.save();
           c.close();
           c.refresh();
-          c.toast?.('方案已下发');
+          c.toast?.('方案已下发，接收人员可查看本版方案');
         };
       },
     );
