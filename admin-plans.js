@@ -416,10 +416,10 @@
       db.catalogInitialized = true;
     }
     if (window.PerfRuleEditor && !db.protectionTemplatesAdded) {
-      const examples = [['store', '新店保护'], ['employee', '新员工保护']].map(([kind, name]) => normalize({
+      const examples = [['store', '新店保护', [1, 0.85]], ['employee', '新员工保护', [1, 1]]].map(([kind, name, coefficients]) => normalize({
         id: 'demo-protection-' + kind, name: '示例 · ' + name, category: C[1], biz: '销售',
         definition: kind === 'store' ? '按门店开业日期判断保护期。' : '按员工入职日期判断保护期。',
-        protection: window.PerfRuleEditor.protectionDefaults(kind), algorithm: '按月保护', demo: true,
+        protection: { ...window.PerfRuleEditor.protectionDefaults(kind), coefficients }, algorithm: '按月保护', demo: true,
       }));
       const insert = db.metrics.findIndex(m => m.id === 'demo-floor');
       db.metrics.splice(insert < 0 ? 0 : insert, 0, ...examples.filter(row => !db.metrics.some(m =>
