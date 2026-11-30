@@ -3,7 +3,7 @@
   'use strict';
   const sheetName = '指标配置',
     all = '通用';
-  const columns = [
+  const originalColumns = [
     '指标名称',
     '指标分类',
     '业务线',
@@ -22,6 +22,12 @@
     '调整值',
     '调整单位',
   ];
+  const protectionColumns = ['保护类型', '起算日期字段', '起始月规则', '保护月数', '保护方式', '每月保护系数'];
+  const columns = [...originalColumns, ...protectionColumns];
+  const protectionKinds = { 新店保护: 'store', 新员工保护: 'employee' };
+  const protectionStarts = { 当月起算: 'current', 按15日分界: 'cutoff15' };
+  const protectionActions = { 最低保底: 'floor', 固定系数: 'set' };
+  const dateFields = () => window.PerfRuleStore.fields().filter((field) => field.type === 'date' && field.key !== 'periodEnd');
   const categories = ['基础绩效', '保护机制', '扣罚项', '行为评价'];
   const key = (m) => JSON.stringify([m.name.trim(), m.biz, m.scope, [...m.jobs].sort()]);
   const values = (arr, k) => [...new Set(arr.map((p) => p[k]).filter(Boolean))];
@@ -57,7 +63,10 @@
       ['基础绩效', '填写业务值来源及算法。达成率需正目标值；其他算法需分档口径。'],
       ['分档口径', '各档填写 下限:上限:绩效值，以分号分隔，例如 0:80:0.8;80:*:1.1。'],
       ['行为评价', '必填最低分、最高分及评分标准；基准分选填。比例在岗位方案中启用后填写。'],
-      ['保护机制', '填写触发条件和非负保护系数；单位为系数。'],
+      ['新店保护／新员工保护', '在末尾六列填写保护类型、日期字段编码、起始月规则、保护月数、保护方式及各月系数。日期字段编码见「选项」。'],
+      ['保护起始月', '当月起算时起算日期所在月为第一个月。按15日分界时，1至15日从当月起算，16日起从次月起算。'],
+      ['每月保护系数', '按第一个月至最后一个月填写，用顿号分隔。一项保护两个月、系数均为 1 的示例填 1、1。'],
+      ['人工确认的保护项', '填写触发条件、调整值及单位「系数」，末尾六列留空。'],
       ['扣罚项', '填写触发条件、非负扣罚值；单位选择系数或元。'],
       ['实际业务值', '由大数据提供；更正须走 VHOME，不纳入此模板。'],
     ]);
@@ -65,7 +74,8 @@
     guide.getColumn(2).width = 86;
     const d = dictionary(c),
       choices = wb.addWorksheet('选项');
-    choices.addRow(['指标分类', '业务线', '层级', '岗位', '基础绩效算法', '扣罚单位']);
+    const dates = dateFields();
+    choices.addRow(['指标分类', '业务线', '层级', '岗位', '基础绩效算法', '扣罚单位', '保护类型', '起始月规则', '保护方式', '日期字段编码', '日期字段名称']);
     const lists = [
       categories,
       d.biz,
@@ -73,10 +83,17 @@
       d.jobs,
       ['达成率', '区间取值', '全量阶梯', '分段累进'],
       ['系数', '元'],
+      Object.keys(protectionKinds),
+      Object.keys(protectionStarts),
+      Object.keys(protectionActions),
+      dates.map((field) => field.key),
+      dates.map((field) => field.label),
     ];
     for (let i = 0; i < Math.max(...lists.map((l) => l.length)); i++)
       choices.addRow(lists.map((l) => l[i] || ''));
     style(choices);
+    choices.getColumn(10).width = 30;
+    choices.getColumn(11).width = 30;
     const bytes = await wb.xlsx.writeBuffer(),
       url = URL.createObjectURL(
         new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
@@ -91,17 +108,15 @@
     if (!sheet) throw Error('未找到「指标配置」工作表，请重新下载模板。');
     if (sheet.actualRowCount > 1001 || sheet.rowCount > 1001) throw Error('单次最多导入 1000 行指标。');
     const header = sheet.getRow(1);
-    if (
-      header.cellCount !== columns.length ||
-      !columns.every((s, i) => header.getCell(i + 1).text.trim() === s)
-    )
+    const layout = header.cellCount === originalColumns.length ? originalColumns : columns;
+    if (header.cellCount !== layout.length || !layout.every((s, i) => header.getCell(i + 1).text.trim() === s))
       throw Error('表头与模板不一致。仅接收指标定义；实际业务值更正请走 VHOME。');
     const d = dictionary(c),
       seen = new Set(c.db.metrics.map(key)),
       out = [];
     sheet.eachRow((row, line) => {
       if (line === 1) return;
-      const cells = columns.map((_, i) => row.getCell(i + 1));
+      const cells = layout.map((_, i) => row.getCell(i + 1));
       if (cells.every((x) => !x.text.trim()) && row.actualCellCount === 0) return;
       const [
         name,
@@ -121,6 +136,7 @@
         condition,
         adjustValue,
         unit,
+        ...protection
       ] = cells.map((x) => x.text.trim());
       const m = {
         name,
@@ -152,7 +168,7 @@
       if (category === '保护机制') m.algorithm = '保底';
       if (category === '扣罚项') m.algorithm = '扣罚';
       let err = '';
-      if (row.cellCount > columns.length) err = '存在模板之外的列。';
+      if (row.cellCount > layout.length) err = '存在模板之外的列。';
       else if (cells.some((x) => x.value && typeof x.value === 'object'))
         err = '请使用文本或数值，不支持公式、链接或日期。';
       else if (!categories.includes(category)) err = '请选择四种指标分类之一。';
@@ -163,7 +179,24 @@
       )
         err = '业务线、层级或岗位不在可选范围内。';
       else if (category === '保护机制' && unit && unit !== '系数') err = '保护机制单位应为系数。';
-      else err = window.PerfPlans.checkMetric(m);
+      else if (protection.some(Boolean)) {
+        const [kind, anchor, start, months, action, coefficients] = protection;
+        if (category !== '保护机制') err = '按月保护配置仅用于保护机制。';
+        else if (!Object.hasOwn(protectionKinds, kind) || !Object.hasOwn(protectionStarts, start) || !Object.hasOwn(protectionActions, action))
+          err = '请按「选项」页填写保护类型、起始月规则和保护方式。';
+        else if (!dateFields().some((f) => f.key === anchor)) err = '请使用「选项」中的日期字段编码。';
+        else if (condition || adjustValue) err = '按月保护使用末尾六列，人工触发条件和调整值请留空。';
+        else {
+          const parts = coefficients.split(/[,，、;；]/).map((part) => part.trim());
+          if (!/^[1-9]\d*$/.test(months) || parts.length !== Number(months) || parts.some((part) => !part || !Number.isFinite(Number(part)) || Number(part) < 0))
+            err = '保护月数须为正整数，并为每个月填写一个非负系数。';
+          else {
+            m.protection = { kind: protectionKinds[kind], anchor, start: protectionStarts[start], months: Number(months), action: protectionActions[action], coefficients: parts.map(Number) };
+            m.algorithm = '按月保护';
+          }
+        }
+      }
+      if (!err) err = window.PerfPlans.checkMetric(m);
       if (!err && seen.has(key(m))) err = '相同名称、业务线、层级和岗位的指标已存在或在文件内重复。';
       seen.add(key(m));
       out.push({ line, m, err });

@@ -35,6 +35,12 @@
 .re-label :is(input, select, textarea) {
   width: 100%;
 }
+[data-protection-settings] > .pa-form-grid {
+  margin-top: 12px;
+}
+[data-protection-controls] > .re-label {
+  max-width: 320px;
+}
 .re-jobs {
   border: 1px solid #cbd5e2;
   border-radius: 4px;

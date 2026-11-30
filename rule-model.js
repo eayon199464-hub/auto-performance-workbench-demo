@@ -22,6 +22,7 @@
     source: i < 5 ? '绩效平台当期名册' : '演示业务数据回传',
     availability: i < 5 ? '是' : '待接入',
     system: i < 5,
+    demo: i >= 5,
   }));
   function state() {
     return { revision: 0, fields: [], versions: [], facts: [] };
@@ -105,6 +106,10 @@
       updatedAt: now,
     };
     if (publish) {
+      if (incoming.protection) {
+        if (metricId) fail('全局保护规则与岗位方案保护指标请分别配置。');
+        record.rule = engine.protectionRule(incoming.protection, allFields, incoming.rule?.order);
+      }
       const why = engine.validate(record.rule);
       if (why) fail(why);
       if (record.rule.scope !== (metricId ? 'metric' : 'total')) fail('规则作用层级与指标不一致');

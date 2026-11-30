@@ -164,6 +164,7 @@
   function describe(r, c) {
     const x = r.rule || blank(r.metricId),
       fs = x.fields || [];
+    const protection = legacyProtection(r);
     return (
       '<dl class="re-details">' +
       [
@@ -176,7 +177,7 @@
         .map(([a, b]) => '<div><dt>' + h(a) + '</dt><dd>' + h(b) + '</dd></div>')
         .join('') +
       '</dl>' +
-      table(
+      (protection ? table(['保护配置', '值'], protectionRows(protection, fmerge(x)).map(pair => pair.map(h))) : table(
         ['顺序', '分支', '命中条件', '执行结果'],
         (x.branches || []).map((b, i) => [
           i + 1,
@@ -184,7 +185,7 @@
           h(readableWhen(b.when, fs)),
           h((actions[b.action?.type] || '') + ' ' + display(b.action?.value, fs)),
         ]),
-      )
+      ))
     );
   }
   Object.assign(funcs, {
@@ -469,6 +470,7 @@
         history.find((v) => (arg.version ? v.version === arg.version : v.status === 'draft')) ||
         history[0];
     const metricId = arg.metricId ?? loaded?.metricId ?? '';
+    if (!metricId && legacyProtection(loaded)) return monthlyProtection(c, loaded);
     const metric = c.db.metrics?.find((m) => m.id === metricId) || loaded?.metric;
     const r = {
       name: arg.name || '',
@@ -833,6 +835,8 @@
       used =
         x.key &&
         (list().some((r) => r.status === 'published' && fieldsUsed(r.rule).has(x.key)) ||
+          c.db.metrics?.some((m) => m.protection?.anchor === x.key) ||
+          c.db.plans?.some((p) => p.metrics?.some((m) => m.protection?.anchor === x.key)) ||
           store()
             .facts?.()
             .some((v) => v.fieldKey === x.key));
@@ -891,7 +895,7 @@
         h((x.options || []).join('\n')) +
         '</textarea></label>' +
         (used
-          ? '<p class="pa-note">该字段已有业务值或已发布版本。若取值口径发生变化，请新增字段，再发布新规则。</p>'
+          ? '<p class="pa-note">该字段已有业务值或已被指标、方案或已发布规则引用。若取值口径发生变化，请新增字段并更新配置。</p>'
           : '') +
         '<p role="alert" class="pa-error"></p><footer class="pa-actions"><button type="button" data-re-cancel>取消</button><button class="pa-primary">保存字段</button></footer></form>',
       (d) => {
@@ -1153,77 +1157,176 @@
       )
     );
   }
-  function monthlyProtection(c) {
-    const dates = dict().filter((f) => f.type === 'date');
-    const choices = Object.fromEntries(dates.map((f) => [f.key, f.label + ' · ' + f.grain]));
-    c.modal(
-      '按月保护',
-      `<form class="re-form"><div class="re-grid">
-      ${label('起算日期字段', sel({ '': '请选择日期字段', ...choices }, '', 'name="anchor" required'))}
-      ${label('适用业务线', sel(arr(optionsFor(c, 'biz')), '销售', 'name="biz"'))}
-      ${label('生效起始月', '<input required name="effective" type="month" value="' + h(c.month) + '">')}
-      ${label('计算方式', sel({ floor: '低于保护系数时补足', set: '直接使用当月系数' }, 'floor', 'name="action"'))}
-      </div><h3>每月系数</h3><p class="pa-note">起算日期所在的自然月为第 1 月。以下系数可修改，保护期结束后沿用原绩效。</p>
-      <div class="re-grid" data-months></div>
-      <div class="pa-actions"><button class="pa-btn" type="button" data-plus>增加一个月</button><button class="pa-btn" type="button" data-minus>移除最后一个月</button></div>
-      <footer class="pa-actions"><button type="button" data-cancel>取消</button><button class="pa-primary">下一步：编辑规则</button></footer></form>`,
-      (d) => {
-        const form = d.querySelector('form');
-        const months = form.querySelector('[data-months]');
-        const minus = form.querySelector('[data-minus]');
-        function addMonth(value = '') {
-          const n = months.children.length + 1;
-          months.insertAdjacentHTML(
-            'beforeend',
-            label(
-              '第 ' + n + ' 月系数',
-              '<input required type="number" step="any" name="coefficient" value="' + value + '">',
-            ),
-          );
-          minus.disabled = n === 1;
-        }
-        addMonth('1.0');
-        addMonth('0.85');
-        form.querySelector('[data-plus]').onclick = () => {
-          addMonth();
-          months.lastElementChild.querySelector('input').focus();
+  const protectionKinds = {store: '新店保护', employee: '新员工保护'};
+  const protectionStarts = {current: '当月起算', cutoff15: '按 15 日分界'};
+  const protectionActions = {floor: '最低保到当月系数', set: '固定为当月系数'};
+  function protectionDefaults(kind = 'store') {
+    return {kind, anchor: kind === 'employee' ? 'employeeStartDate' : 'storeOpeningDate',
+      start: kind === 'employee' ? 'cutoff15' : 'current', months: 2, action: 'floor', coefficients: [1, 1]};
+  }
+  function protectionRows(config, fields = dict()) {
+    return [
+      ['保护指标', protectionKinds[config.kind]],
+      ['起算依据', fields.find((f) => f.key === config.anchor)?.label || config.anchor],
+      ['起始月规则', config.start === 'cutoff15' ? '1–15 日从当月起算，16 日起从次月起算' : protectionStarts[config.start]],
+      ['保护月数', config.months + ' 个自然月'],
+      ['命中后的处理方式', protectionActions[config.action]],
+      ['各月系数', config.coefficients.map((v, i) => '第 ' + (i + 1) + ' 月 ' + v).join('，')],
+    ];
+  }
+  function protectionControls(initial, allowManual = false) {
+    const p = initial || protectionDefaults();
+    const kinds = allowManual ? {...protectionKinds, manual: '其他保护（人工判断）'} : protectionKinds;
+    const dates = dict().filter(f => f.type === 'date' && (f.key !== 'periodEnd' || f.key === p.anchor));
+    return '<div data-protection-controls>' +
+      label('保护类型', sel(kinds, p.kind, 'name="protectionKind"')) +
+      '<div data-protection-settings><div class="pa-form-grid">' +
+      label('起算依据', sel(Object.fromEntries(dates.map(f => [f.key, f.label + ' · ' + f.grain])), p.anchor, 'name="protectionAnchor"')) +
+      label('起始月规则', sel(protectionStarts, p.start, 'name="protectionStart"')) +
+      label('保护月数', '<input type="number" min="1" step="1" name="protectionMonths" value="' + h(p.months) + '">') +
+      label('命中后的处理方式', sel(protectionActions, p.action, 'name="protectionAction"')) +
+      '</div><div class="pa-form-grid" data-protection-tiers></div><div class="pa-actions" data-protection-pages></div>' +
+      '<p class="pa-note" data-protection-summary></p></div></div>';
+  }
+  function bindProtection(form, initial, onKindChange) {
+    const n = form.elements, root = form.querySelector('[data-protection-controls]');
+    const settings = root.querySelector('[data-protection-settings]');
+    const tiers = root.querySelector('[data-protection-tiers]');
+    const pages = root.querySelector('[data-protection-pages]');
+    const summary = root.querySelector('[data-protection-summary]');
+    const values = (initial?.coefficients || [1, 1]).map(String);
+    let page = 0;
+    const pageSize = 12;
+    function draw() {
+      settings.hidden = n.protectionKind.value === 'manual';
+      settings.querySelectorAll('input,select').forEach(el => { el.disabled = settings.hidden; });
+      if (settings.hidden) return;
+      const count = Number(n.protectionMonths.value);
+      const valid = Number.isSafeInteger(count) && count > 0;
+      const last = valid ? Math.ceil(count / pageSize) - 1 : 0;
+      page = Math.max(0, Math.min(last, page));
+      tiers.innerHTML = '';
+      const end = valid ? Math.min(count, (page + 1) * pageSize) : 0;
+      for (let i = page * pageSize; i < end; i++) {
+        tiers.insertAdjacentHTML('beforeend', label('第 ' + (i + 1) + ' 月系数',
+          '<input type="number" step="any" min="0" data-protection-tier="' + i + '" value="' + h(values[i] ?? '') + '">'));
+      }
+      pages.innerHTML = last > 0
+        ? '<button type="button" data-protection-prev ' + (!page ? 'disabled' : '') + '>上一页</button><span>' +
+          (page + 1) + ' / ' + (last + 1) + '</span><button type="button" data-protection-next ' +
+          (page === last ? 'disabled' : '') + '>下一页</button>' : '';
+      summary.textContent = valid ? '起始月为第 1 月，从第 1 月到第 ' + count + ' 月（含）适用。' +
+        (n.protectionStart.value === 'cutoff15' ? '1–15 日从当月起算，16 日起从次月起算。' : '') +
+        '起算日期缺失时显示待取数。' : '保护月数须为正整数。';
+    }
+    tiers.addEventListener('input', event => {
+      const input = event.target;
+      if (input.hasAttribute('data-protection-tier')) values[Number(input.dataset.protectionTier)] = input.value;
+    });
+    pages.addEventListener('click', event => {
+      const b = event.target.closest('button');
+      if (!b || b.disabled) return;
+      page += b.hasAttribute('data-protection-prev') ? -1 : 1;
+      draw();
+    });
+    n.protectionKind.addEventListener('change', () => {
+      const kind = n.protectionKind.value;
+      if (kind !== 'manual') {
+        const defaults = protectionDefaults(kind);
+        n.protectionAnchor.value = defaults.anchor;
+        n.protectionStart.value = defaults.start;
+      }
+      draw();
+      onKindChange?.(kind);
+    });
+    n.protectionMonths.addEventListener('input', draw);
+    n.protectionStart.addEventListener('change', draw);
+    draw();
+    return () => {
+      const kind = n.protectionKind.value;
+      if (kind === 'manual') return null;
+      const months = Number(n.protectionMonths.value);
+      return {kind, anchor:n.protectionAnchor.value, start:n.protectionStart.value, months,
+        action:n.protectionAction.value, coefficients:values.slice(0, months).map(v => v == null || v === '' ? null : Number(v))};
+    };
+  }
+  function legacyProtection(r) {
+    if (!r || r.metricId || r.rule?.onNoMatch !== 'skip') return null;
+    if (r.protection) return r.protection;
+    const bs = r.rule?.branches;
+    if (!bs?.length) return null;
+    const first = bs[0].when?.all?.[0]?.left?.args?.[0]?.field;
+    const action = bs[0].action?.type;
+    if (!first || first === 'periodEnd' || !['set','floor'].includes(action)) return null;
+    const allMatch = bs.every((b, i) => {
+      const g = b.when?.all?.[0], left = g?.left;
+      return b.when?.all?.length === 1 && !b.confirm && !b.requiresConfirmation &&
+        g.op === 'eq' && g.right?.value === i && left?.op === 'calendarMonths' &&
+        left.args?.length === 2 && left.args[0].field === first && left.args[1].field === 'periodEnd' &&
+        b.action?.type === action && Number.isFinite(b.action?.value?.value) && b.action.value.value >= 0;
+    });
+    return allMatch ? {kind: first === 'employeeStartDate' ? 'employee' : 'store', anchor:first,
+      start:'current', months:bs.length, action, coefficients:bs.map(b => b.action.value.value)} : null;
+  }
+  function monthlyProtection(c, record) {
+    if (!can(c)) return;
+    const p = legacyProtection(record) || protectionDefaults();
+    const from = record?.status === 'published'
+      ? [c.month, record.effectiveFrom].sort().at(-1) : record?.effectiveFrom || c.month;
+    const previousEnd = record?.effectiveTo && record.effectiveTo >= from ? record.effectiveTo : '';
+    const defaultOrder = Math.max(0, ...list().filter(r => !r.metricId).map(r => r.rule.order || 0)) + 10;
+    c.modal(record ? '编辑按月保护' : '按月保护',
+      '<form class="re-form"><div class="pa-form-grid">' +
+      label('规则名称', '<input required maxlength="100" name="ruleName" value="' + h(record?.name || protectionKinds[p.kind]) + '">') +
+      label('适用业务线', sel(arr(optionsFor(c, 'biz', record?.biz)), record?.biz || '销售', 'name="biz"')) +
+      label('适用层级', sel(arr(optionsFor(c, 'scope', record?.scope)), record?.scope || '通用', 'name="scope"')) +
+      label('生效起始月', '<input type="month" required name="effective" value="' + h(from) + '">') +
+      label('生效终止月（可选）', '<input type="month" name="effectiveTo" value="' + h(previousEnd) + '">') +
+      label('执行顺序（小值优先）', '<input required type="number" min="0" step="1" name="order" value="' + h(record?.rule.order ?? defaultOrder) + '">') +
+      '</div><details><summary>适用岗位</summary><div data-rule-jobs></div></details><fieldset><legend>保护配置</legend>' +
+      protectionControls(p) + '</fieldset><p class="pa-error" role="alert"></p><footer class="pa-actions">' +
+      '<button type="button" data-close>取消</button><button type="submit" value="draft">保存草稿</button>' +
+      '<button class="pa-primary" type="submit" value="publish">发布规则</button></footer></form>',
+      d => {
+        const f = d.querySelector('form'), n = f.elements;
+        const jobBox = f.querySelector('[data-rule-jobs]');
+        const drawJobs = (selected) => {
+          jobBox.innerHTML = jobsForBusiness(c, n.biz.value, selected)
+            .map(j => '<label><input type="checkbox" name="job" value="' + h(j) + '" ' +
+              (selected.includes(j) ? 'checked' : '') + '> ' + h(j) + '</label>').join('');
         };
-        minus.onclick = () => {
-          months.lastElementChild.remove();
-          minus.disabled = months.children.length === 1;
-        };
-        form.querySelector('[data-cancel]').onclick = c.close;
-        form.onsubmit = (event) => {
+        drawJobs(record?.jobs || []);
+        n.biz.onchange = () => drawJobs([]);
+        const read = bindProtection(f, p, kind => {
+          if (Object.values(protectionKinds).includes(n.ruleName.value)) n.ruleName.value = protectionKinds[kind];
+        });
+        f.querySelector('[data-close]').onclick = c.close;
+        let busy = false;
+        f.onsubmit = async event => {
           event.preventDefault();
-          const data = new FormData(form);
-          const anchor = dates.find((f) => f.key === data.get('anchor'));
-          if (!anchor) return;
-          const rule = blank('');
-          rule.branches = data.getAll('coefficient').map((v, i) => ({
-            ...branch(),
-            label: '第 ' + (i + 1) + ' 月',
-            when: {
-              all: [
-                {
-                  left: { op: 'calendarMonths', args: [{ field: anchor.key }, { field: 'periodEnd' }] },
-                  op: 'eq',
-                  right: { value: i },
-                },
-              ],
-            },
-            action: { type: data.get('action'), value: { value: Number(v) } },
-          }));
-          editor(c, {
-            record: {
-              name: anchor.label + '分月保护',
-              biz: data.get('biz'),
-              effectiveFrom: data.get('effective'),
-            },
-            template: rule,
-          });
+          if (busy || !can(c)) return;
+          const publish = event.submitter?.value === 'publish';
+          try {
+            const config = read();
+            const fields = dict();
+            const error = window.PerfRuleEngine.validateProtection(config, fields);
+            if (error) throw Error(error);
+            const rule = window.PerfRuleEngine.protectionRule(config, fields, Number(n.order.value));
+            const data = {...record, id: record?.id || branch().id, metricId:'', name:n.ruleName.value.trim(),
+              biz:n.biz.value, scope:n.scope.value, jobs:new FormData(f).getAll('job'),
+              effectiveFrom:n.effective.value, effectiveTo:n.effectiveTo.value, protection:config, rule};
+            const issue = validateUI(data, fields, !publish);
+            if (issue) throw Error(issue);
+            busy = true;
+            await store().saveRule(data, publish);
+            c.close();
+            c.refresh();
+            c.toast(publish ? '保护规则已发布' : '保护规则草稿已保存');
+          } catch (ex) {
+            f.querySelector('[role=alert]').textContent = ex.message || '保护规则保存失败。';
+          } finally { busy = false; }
         };
-      },
-    );
+      });
   }
   function start(c) {
     const ms = c.db.metrics || [];
@@ -1306,5 +1409,9 @@
     open: editor,
     libraryPanel: configurationPanel,
     history,
+    protectionDefaults,
+    protectionControls,
+    bindProtection,
+    protectionRows,
   });
 })();

@@ -7,7 +7,7 @@
   const types = ['number', 'text', 'enum', 'boolean', 'date'];
   const actions = ['set', 'multiply', 'add', 'subtract', 'floor', 'cap', 'amount'];
   const comparisons = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'notIn'];
-  const dateOps = ['months', 'calendarMonths', 'monthIndex', 'days'];
+  const dateOps = ['months', 'calendarMonths', 'monthIndex', 'days', 'protectionOffset15'];
   const arithmetic = ['add', 'sub', 'mul', 'div', 'min', 'max', 'abs'];
   const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
   const own = (obj, key) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
@@ -39,6 +39,48 @@
     if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
     const d = new Date(value + 'T00:00:00.000Z');
     return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value ? d : null;
+  }
+
+  function validateProtection(config, fields) {
+    if (!config || !['store', 'employee'].includes(config.kind)) return '请选择新店保护或新员工保护。';
+    if (config.anchor === 'periodEnd' || !fields?.some((f) => f.key === config.anchor && f.type === 'date'))
+      return '请选择已登记的起算日期字段。';
+    if (!['current', 'cutoff15'].includes(config.start)) return '请选择保护起始月规则。';
+    if (!Number.isSafeInteger(config.months) || config.months < 1) return '保护月数须为正整数。';
+    if (!['floor', 'set'].includes(config.action)) return '请选择保底或固定系数。';
+    if (!Array.isArray(config.coefficients) || config.coefficients.length !== config.months)
+      return '请为每个保护月填写系数。';
+    for (const value of config.coefficients)
+      if (!Number.isFinite(value) || value < 0) return '各月保护系数须为非负数。';
+    return '';
+  }
+
+  // Both protection indicators use zero-based offsets from their chosen starting month.
+  // Existing rules retain the original date operators and behaviour.
+  function protectionRule(config, fields, order = 10) {
+    const invalid = validateProtection(config, fields);
+    if (invalid) throw Error(invalid);
+    const anchor = fields.find((f) => f.key === config.anchor);
+    const offset = {
+      op: config.start === 'cutoff15' ? 'protectionOffset15' : 'calendarMonths',
+      args: [{ field: anchor.key }, { field: 'periodEnd' }],
+    };
+    return {
+      version: 1,
+      scope: 'total',
+      order,
+      onNoMatch: 'skip',
+      fields: [
+        { key: anchor.key, label: anchor.label, type: 'date' },
+        { key: 'periodEnd', label: '考核月末日期', type: 'date' },
+      ],
+      branches: config.coefficients.map((value, i) => ({
+        id: 'protection-month-' + (i + 1),
+        label: '保护期第 ' + (i + 1) + ' 月',
+        when: { left: offset, op: 'eq', right: { value: i } },
+        action: { type: config.action, value: { value } },
+      })),
+    };
   }
 
   function depthCheck(depth) {
@@ -218,6 +260,7 @@
       t = isoDate(end);
     if (!s || !t) fail('error', '日期无效，请使用 YYYY-MM-DD。');
     const diff = (t.getUTCFullYear() - s.getUTCFullYear()) * 12 + t.getUTCMonth() - s.getUTCMonth();
+    if (op === 'protectionOffset15') return diff - (s.getUTCDate() > 15 ? 1 : 0);
     if (op === 'days') return (t - s) / 86400000;
     if (op === 'calendarMonths') return diff;
     if (op === 'monthIndex') {
@@ -433,7 +476,7 @@
     }
   }
 
-  const api = { validate, evaluate, run };
+  const api = { validate, evaluate, run, validateProtection, protectionRule };
   if (typeof window !== 'undefined') window.PerfRuleEngine = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

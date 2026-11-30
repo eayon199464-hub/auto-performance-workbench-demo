@@ -231,6 +231,9 @@
                 .filter(Boolean)
                 .map((key) => ({ field: { key } })),
             })),
+          x.pl.metrics
+            .filter((m) => m.category === '保护机制' && m.protection)
+            .map((m) => ({ fields: [{ field: { key: m.protection.anchor } }] })),
         );
     const facts = api().facts();
     return rules.some((v) =>

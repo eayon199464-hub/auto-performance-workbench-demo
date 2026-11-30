@@ -7,6 +7,8 @@
   'use strict';
   const examplePeriod = '2026-11';
   const examplePerson = { id: 'E011', job: '产品专家', biz: '销售', scope: '一线（1+N）' };
+  const openingDates = { '华东大区 · 示范一店': '2026-10-28', '华中大区 · 示范一店': '2026-11-03' };
+  const startDates = { E001: '2026-11-15', E011: '2026-11-16' };
   const salesKeys = ['demoSalesActual', 'demoSalesTarget'];
   const sourceFields = [
     ['销售', ...salesKeys, '当月实际销量', '当月销量目标'],
@@ -30,8 +32,14 @@
     })),
   );
   function demoValues(period, person) {
-    if (period !== examplePeriod || person?.id !== examplePerson.id || person.biz !== '销售') return {};
-    return { demoSalesActual: 120, demoSalesTarget: 100 };
+    if (!person) return {};
+    const values = {};
+    if (period === examplePeriod && person.id === examplePerson.id && person.biz === '销售')
+      Object.assign(values, { demoSalesActual: 120, demoSalesTarget: 100 });
+    // Synthetic master-data examples. An actual period/subject receipt wins in rule-model.values.
+    if (Object.hasOwn(openingDates, person.store)) values.storeOpeningDate = openingDates[person.store];
+    if (Object.hasOwn(startDates, person.id)) values.employeeStartDate = startDates[person.id];
+    return values;
   }
   function jobs(c, biz, extra = []) {
     const byJob = new Map();

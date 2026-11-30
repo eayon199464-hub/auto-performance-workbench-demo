@@ -289,6 +289,10 @@
   api.resolveMetric = resolveMetric;
   function checkMetric(m) {
     if (!m.name?.trim() || !m.definition?.trim()) return '请填写指标名称和指标定义。';
+    if (m.category === C[1] && m.protection) {
+      if (!window.PerfRuleEngine?.validateProtection) return '保护规则计算未加载。';
+      return window.PerfRuleEngine.validateProtection(m.protection, window.PerfRuleStore.fields());
+    }
     if (m.customRule || m.ruleRecord) {
       const v = m.ruleRecord;
       if (!v || v.status !== 'published' || !v.rule || v.metricId !== m.id)
@@ -410,6 +414,17 @@
         for (const m of [...(group.metrics || []), ...(group.options || [])])
           add({ business: group.biz, scope: group.scope, job: group.job, ...m });
       db.catalogInitialized = true;
+    }
+    if (window.PerfRuleEditor && !db.protectionTemplatesAdded) {
+      const examples = [['store', '新店保护'], ['employee', '新员工保护']].map(([kind, name]) => normalize({
+        id: 'demo-protection-' + kind, name: '示例 · ' + name, category: C[1], biz: '销售',
+        definition: kind === 'store' ? '按门店开业日期判断保护期。' : '按员工入职日期判断保护期。',
+        protection: window.PerfRuleEditor.protectionDefaults(kind), algorithm: '按月保护', demo: true,
+      }));
+      const insert = db.metrics.findIndex(m => m.id === 'demo-floor');
+      db.metrics.splice(insert < 0 ? 0 : insert, 0, ...examples.filter(row => !db.metrics.some(m =>
+        m.id === row.id || (m.name === row.name && m.category === row.category && m.biz === row.biz))));
+      db.protectionTemplatesAdded = true;
     }
     if (db.planMonths[month]) return;
     db.planMonths[month] = true;
@@ -545,6 +560,8 @@
     const oldUsage =
       orig && c.db.plans.some((p) => p.status === '已下发' && p.metrics.some((m) => m.id === orig.id));
     const score = x.manualScore || {};
+    const protectionUI = window.PerfRuleEditor;
+    const initialProtection = x.protection || (orig && x.category === C[1] ? { ...protectionUI.protectionDefaults(), kind:'manual' } : protectionUI.protectionDefaults());
     c.modal(
       orig ? '编辑指标' : '新增指标',
       `<form><div class="pa-form-grid">${field('指标名称', input('name', x.name, 'required maxlength="100" autofocus'))}${field('指标分类', sel('category', C, x.category || C[0]))}${field('业务线', sel('biz', bizes, x.biz || un))}${field('适用层级', sel('scope', scopes, x.scope || un))}${jobsPicker()}</div>${field('指标定义', `<textarea required name="definition" maxlength="2000">${e(x.definition)}</textarea>`)}<fieldset data-kind="base"><legend>基础绩效计分</legend><div class="pa-form-grid">${field('计分方式', sel('algorithm', A, A.includes(x.algorithm) ? x.algorithm : A[0]))}
@@ -553,7 +570,7 @@
       <label data-target-field>目标值字段<select name="targetKey"></select></label>
       <label data-target>固定目标值${input('target', x.target ?? '', 'type="number" step="any"')}</label>
       </div><p data-readout class="pa-note" aria-live="polite"></p>
-      <label data-bands>分档口径（下限:上限:分值；多档用分号分隔）${input('bands', x.bands, 'placeholder="0:80:60;80:100:85;100:*:110"')}</label></fieldset><fieldset data-kind="score"><legend>人工评分标准</legend><div class="pa-form-grid">${field('最低分', input('min', score.min ?? 0, 'type="number" min="0" step="any"'))}${field('最高分', input('max', score.max ?? 100, 'type="number" min="0" step="any"'))}${field('基准分（选填）', input('base', score.base, 'type="number" step="any"'))}</div>${field('评分标准', `<textarea name="criteria" placeholder="填写评分档次、对应分值和判断依据">${e(score.criteria)}</textarea>`)}</fieldset><fieldset data-kind="adjust"><legend>适用规则</legend>${field('触发条件', input('condition', x.condition))}<div class="pa-form-grid"><label><span data-adjustlabel></span>${input('adjustValue', x.adjustValue, 'type="number" min="0" step="any"')}</label><label data-unit>扣罚单位${sel('unit', ['系数', '元'], x.unit || '系数')}</label></div></fieldset>${oldUsage ? '<p class="pa-note">已下发方案保留原评分口径。此次修改保存为新版本，供后续方案选用。</p>' : ''}${footer('保存指标')}</form>`,
+      <label data-bands>分档口径（下限:上限:分值；多档用分号分隔）${input('bands', x.bands, 'placeholder="0:80:60;80:100:85;100:*:110"')}</label></fieldset><fieldset data-kind="score"><legend>人工评分标准</legend><div class="pa-form-grid">${field('最低分', input('min', score.min ?? 0, 'type="number" min="0" step="any"'))}${field('最高分', input('max', score.max ?? 100, 'type="number" min="0" step="any"'))}${field('基准分（选填）', input('base', score.base, 'type="number" step="any"'))}</div>${field('评分标准', `<textarea name="criteria" placeholder="填写评分档次、对应分值和判断依据">${e(score.criteria)}</textarea>`)}</fieldset><fieldset data-kind="protection"><legend>保护配置</legend>${protectionUI.protectionControls(initialProtection, true)}</fieldset><fieldset data-kind="adjust"><legend>适用规则</legend>${field('触发条件', input('condition', x.condition))}<div class="pa-form-grid"><label><span data-adjustlabel></span>${input('adjustValue', x.adjustValue, 'type="number" min="0" step="any"')}</label><label data-unit>扣罚单位${sel('unit', ['系数', '元'], x.unit || '系数')}</label></div></fieldset>${oldUsage ? '<p class="pa-note">已下发方案保留原评分口径。此次修改保存为新版本，供后续方案选用。</p>' : ''}${footer('保存指标')}</form>`,
       (d) => {
         const f = d.querySelector('form'),
           n = f.elements,
@@ -563,6 +580,16 @@
           readsTarget = () => isRatio() && n.targetMode.value === '读取已有目标',
           fieldOptions = () => binding.numberFields(c, n.biz.value);
         const legacyKey = '__previous_source__';
+        let generatedName = '', generatedDefinition = '';
+        function updateProtectionText() {
+          const kind = n.category.value === C[1] ? n.protectionKind.value : '';
+          const text = kind === 'store' ? ['新店保护', '按门店开业日期判断保护期。'] :
+            kind === 'employee' ? ['新员工保护', '按员工入职日期判断保护期。'] : ['', ''];
+          if (!orig && (!n.name.value || n.name.value === generatedName)) n.name.value = text[0];
+          if (!orig && (!n.definition.value || n.definition.value === generatedDefinition)) n.definition.value = text[1];
+          [generatedName, generatedDefinition] = text;
+        }
+        const readProtection = protectionUI.bindProtection(f, initialProtection, updateProtectionText);
         function refreshFields(initial) {
           const all = fieldOptions();
           const actual = initial ? x.actualKey || (legacySource ? legacyKey : '') : n.actualKey.value;
@@ -640,7 +667,10 @@
           const cat = n.category.value;
           q('[data-kind=base]').hidden = cat !== C[0];
           q('[data-kind=score]').hidden = cat !== C[3];
-          q('[data-kind=adjust]').hidden = ![C[1], C[2]].includes(cat);
+          const protectionBox = q('[data-kind=protection]');
+          protectionBox.disabled = protectionBox.hidden = cat !== C[1];
+          const adjustmentBox = q('[data-kind=adjust]');
+          adjustmentBox.disabled = adjustmentBox.hidden = !(cat === C[2] || (cat === C[1] && n.protectionKind.value === 'manual'));
           q('[data-adjustlabel]').textContent = cat === C[1] ? '保底系数' : '每次扣减值';
           q('[data-unit]').hidden = cat !== C[2];
           q('[data-target-mode]').hidden = !isRatio();
@@ -655,6 +685,7 @@
         }
         refreshFields(true);
         toggle();
+        n.category.addEventListener('change', updateProtectionText);
         n.biz.addEventListener('change', () => {
           refreshFields(false);
           preview();
@@ -669,6 +700,7 @@
           const v = Object.fromEntries(new FormData(f));
           v.category = n.category.value;
           v.algorithm = n.algorithm.value;
+          const protection = v.category === C[1] ? readProtection() : null;
           const actualKey = v.actualKey === legacyKey ? '' : v.actualKey,
             targetKey = readsTarget() ? v.targetKey : '',
             actual = fieldOptions().find((item) => item.key === actualKey),
@@ -683,7 +715,8 @@
               name: v.name.trim(),
               definition: v.definition.trim(),
               category: v.category,
-              algorithm: v.category === C[0] ? v.algorithm : v.category === C[3] ? '人工评分' : '',
+              algorithm: v.category === C[0] ? v.algorithm : v.category === C[3] ? '人工评分' : protection ? '按月保护' : '',
+              protection,
               target: v.category === C[0] && isRatio() && !readsTarget() ? v.target : '',
               actualKey: v.category === C[0] ? actualKey : '',
               targetKey: v.category === C[0] ? targetKey : '',
@@ -694,10 +727,10 @@
               source:
                 v.category === C[0]
                   ? actual?.label || (v.actualKey === legacyKey ? legacySource : '')
-                  : '人工确认',
-              condition: v.condition.trim(),
+                  : protection ? protection.anchor : '人工确认',
+              condition: v.condition?.trim() || '',
               unit: v.category === C[2] ? v.unit : '系数',
-              adjustValue: v.adjustValue === '' ? null : +v.adjustValue,
+              adjustValue: num(v.adjustValue) ? +v.adjustValue : null,
               manualScore:
                 v.category === C[3]
                   ? {
@@ -855,7 +888,7 @@
             ['业务线', m.biz],
             ['适用岗位', m.jobs.join('、') || '全部岗位'],
             ['指标定义', m.definition],
-            ...(m.customRule
+            ...(m.protection ? window.PerfRuleEditor.protectionRows(m.protection) : m.customRule
               ? [
                   ['计分方式', m.standardBinding && simpleRatio(m.ruleRecord) ? A[0] : customAlgorithm],
                   ['本月适用规则', m.ruleRecord ? metricRuleLabel(m) : '暂无已发布版本'],
@@ -897,13 +930,14 @@
     c.on('[data-m-export]', 'click', () =>
       c.csv(
         '指标库清单',
-        ['指标名称', '指标分类', '业务线', '适用岗位', '评分标准'],
+        ['指标名称', '指标分类', '业务线', '适用岗位', '评分标准', '保护配置'],
         rows.map((m) => [
           m.name,
           m.category,
           m.biz,
           m.jobs.join('、') || '全部岗位',
           m.manualScore?.criteria || '',
+          m.protection ? protectionSummary(m) : '',
         ]),
       ),
     );
@@ -956,6 +990,9 @@
     const ids = new Set(c.visiblePeople.map((x) => x.id));
     return (p.people || []).filter((x) => ids.has(x.id));
   }
+  function protectionSummary(m) {
+    return window.PerfRuleEditor.protectionRows(m.protection).slice(1).map(pair => pair.join('：')).join('；');
+  }
   function planDetail(c, p) {
     if (!p) return;
     const data = p.metrics
@@ -965,7 +1002,7 @@
           e(m.category),
           weighted(m) ? e(m.weight) + '%' : '—',
           e(
-            m.ruleRecord
+            m.protection ? protectionSummary(m) : m.ruleRecord
               ? metricRuleLabel(m)
               : m.category === C[3]
                 ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分 · ${m.manualScore?.criteria || '待配置'}`
@@ -1021,7 +1058,8 @@
         const master = c.db.metrics.find((x) => x.id === m.id);
         if (!master) return m;
         const next = resolveMetric(master, c.month, group());
-        if (next.customRule || m.customRule || m.ruleRecord) return { ...clone(next), weight: m.weight };
+        if (next.protection || m.protection || next.customRule || m.customRule || m.ruleRecord)
+          return { ...clone(next), weight: m.weight };
         return m;
       });
     }
@@ -1068,7 +1106,7 @@
                     row([
                       e(m.name),
                       e(m.category),
-                      m.ruleRecord
+                      m.protection ? e(protectionSummary(m)) : m.ruleRecord
                         ? e(metricRuleLabel(m))
                         : m.category === C[0] && m.algorithm === A[0]
                           ? `<input data-plan-target="${i}" type="number" step="any" style="width:83px" aria-label="${e(m.name)}本期目标" value="${e(m.target)}">`
@@ -1224,6 +1262,8 @@
           const master = c.db.metrics.find((x) => x.id === m.id);
           if (!master) continue;
           const current = resolveMetric(master, p.month, p);
+          if ((current.protection || m.protection) && current.version !== m.version)
+            return m.name + '的保护配置已变更，请重新编辑草稿并保存。';
           if (
             (current.customRule || m.customRule || m.ruleRecord) &&
             (current.ruleRecord?.id !== m.ruleRecord?.id ||

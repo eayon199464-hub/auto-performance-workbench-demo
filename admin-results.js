@@ -56,7 +56,7 @@
                     at: '演示初始确认',
                     by: owner(p),
                   };
-                if (m.category === penalty || m.category === floor)
+                if (m.category === penalty || (m.category === floor && !m.protection))
                   r.manual[m.id] = {
                     apply: false,
                     why: '示例：本期无触发记录',
@@ -105,6 +105,7 @@
     let total = 0,
       weight = 0,
       minimum = null,
+      fixedCoefficient = null,
       debit = 0,
       amount = 0,
       reason = '';
@@ -208,7 +209,7 @@
           if (!Number.isFinite(part)) throw Error('计分口径异常');
           total += part;
           msg = '已计算';
-        } else if (m.category === penalty || m.category === floor) {
+        } else if (m.category === penalty || (m.category === floor && !m.protection)) {
           if (!t) throw Error('待确认是否适用');
           input = t.apply ? '适用' : '不适用';
           if (t.apply) {
@@ -225,7 +226,7 @@
               msg = '减 ' + fmt(m.adjustValue);
             }
           } else msg = '已确认不适用';
-        } else throw Error('类别待配置');
+        } else if (m.category !== floor) throw Error('类别待配置');
       } catch (err) {
         msg = err.message;
         reason ||= msg;
@@ -233,8 +234,40 @@
       return { m, input, target, targetKind, score, part, msg, t };
     });
     if (Math.abs(weight - 100) > 0.000001) reason ||= '总权重非 100%';
-    if (minimum != null && debit > 0) reason ||= '保护与扣罚同时触发，执行顺序待确认';
-    let coefficient = reason ? null : Math.max(total, minimum ?? -Infinity) - debit;
+    const beforeProtection = { coefficient: reason ? null : total, amount };
+    for (const item of ds.filter((entry) => entry.m.category === floor && entry.m.protection)) {
+      const { m } = item;
+      try {
+        if (historical) throw Error('历史保护结果缺少计算快照');
+        const rule = window.PerfRuleEngine.protectionRule(m.protection, fields);
+        const out = evaluate({ name: m.name, version: m.version || 1, rule }, beforeProtection, m.name);
+        if (out.status === 'skipped') {
+          item.input = '未命中';
+          item.msg = '本考核月不在保护期';
+          continue;
+        }
+        if (out.status === 'missing') throw Error('待补数据：' + out.reason);
+        if (out.status !== 'applied') throw Error(out.reason || '保护取值待核实');
+        const hit = out.trace.find((step) => step.matched);
+        item.input = hit.label;
+        if (hit.action === 'set') {
+          if (fixedCoefficient != null && fixedCoefficient !== hit.operand)
+            throw Error('同月命中的固定保护系数不一致，待核对');
+          fixedCoefficient = hit.operand;
+          item.msg = '固定为 ' + fmt(hit.operand);
+        } else {
+          minimum = Math.max(minimum ?? -Infinity, hit.operand);
+          item.msg = '最低保到 ' + fmt(hit.operand);
+        }
+      } catch (err) {
+        item.msg = err.message;
+        reason ||= m.name + '：' + item.msg;
+      }
+    }
+    if (fixedCoefficient != null && minimum != null && fixedCoefficient < minimum)
+      reason ||= '同月命中的固定系数低于保底系数，待核对';
+    if ((minimum != null || fixedCoefficient != null) && debit > 0) reason ||= '保护与扣罚同时触发，执行顺序待确认';
+    let coefficient = reason ? null : Math.max(fixedCoefficient ?? total, minimum ?? -Infinity) - debit;
     const globals = historical
       ? []
       : (store?.globalVersions(period, x.p) || []).slice().sort((a, b) => a.rule.order - b.rule.order);
@@ -304,6 +337,7 @@
       total,
       debit,
       minimum,
+      fixedCoefficient,
       amount,
       ds,
     };
@@ -318,7 +352,7 @@
     canFix = (c) => ['后台HRBP', '后台业务老师', '区域总', '1+N店长'].includes(c.role),
     canTask = (c, x, m) =>
       (c.role === owner(x.p) && [behavior, penalty].includes(m.category)) ||
-      (m.category === floor && c.role === '后台HRBP');
+      (m.category === floor && !m.protection && c.role === '后台HRBP');
   function form(c, title, body, submit, fn) {
     c.modal(
       title,
@@ -689,7 +723,9 @@
                   : m.algorithm + ' · ' + (m.bands || '')
             : m.category === behavior
               ? `人工评分 · 满分 ${fmt(m.manualScore?.max)}`
-              : m.condition,
+              : m.protection
+                ? (m.protection.kind === 'store' ? '新店保护' : '新员工保护') + ' · ' + m.protection.months + ' 个自然月'
+                : m.condition,
         ),
         e(
           m.category === base && usesRule(m) && !targetKind
@@ -702,7 +738,7 @@
         fmt(score),
         fmt(part),
         e(msg),
-        e(x.r.manual[m.id] ? [x.r.manual[m.id].why, x.r.manual[m.id].by].filter(Boolean).join(' · ') : '—'),
+        e(m.protection ? '按起算日期自动判断' : x.r.manual[m.id] ? [x.r.manual[m.id].why, x.r.manual[m.id].by].filter(Boolean).join(' · ') : '—'),
         ...(withFix
           ? [
               m.category === base &&
@@ -781,7 +817,7 @@
         `<div class="pa-stats"><div class="pa-stat"><strong>${fmt(a.value)}</strong><span>最终绩效系数</span></div><div class="pa-stat"><strong>${fmt(a.amount)}</strong><span>单列扣罚金额（元）</span></div></div>` +
         note(
           a.reason ||
-            `基础绩效与行为评价加权 ${fmt(a.total)}${a.minimum != null ? '，保护下限 ' + fmt(a.minimum) : ''}，扣减系数 ${fmt(a.debit)}。`,
+            `基础绩效与行为评价加权 ${fmt(a.total)}${a.fixedCoefficient != null ? '，保护固定系数 ' + fmt(a.fixedCoefficient) : ''}${a.minimum != null ? '，保护下限 ' + fmt(a.minimum) : ''}，扣减系数 ${fmt(a.debit)}。`,
         ) +
         metricTable(c, x, mode === 'tracking') +
         ruleDetail(c, x, a, mode);
@@ -910,7 +946,7 @@
           .map((m, i) => ({ ...x, m, i }))
           .filter(
             (y) =>
-              [behavior, penalty, floor].includes(y.m.category) &&
+              [behavior, penalty, floor].includes(y.m.category) && !y.m.protection &&
               (c.role === '后台HRBP' || canTask(c, x, y.m)),
           ),
       );
