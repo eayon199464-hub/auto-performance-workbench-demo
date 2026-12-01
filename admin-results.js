@@ -14,7 +14,10 @@
   const finite = (v) => v !== null && v !== undefined && String(v).trim() !== '' && Number.isFinite(+v),
     fmt = (v) => (finite(v) ? String(Number((+v).toFixed(4))) : '—'),
     now = () => new Date().toLocaleString('zh-CN', { hour12: false }),
-    owner = (p) => (p.scope === '区域中台' ? '区域总' : '后台业务老师');
+    owner = (p) => window.PerfAdmin?.isDistrictSubject?.(p) ? '区域总' : p.scope === '一线（1+N）' ? '后台业务老师' : null;
+  const assignPending = '办理人待核对';
+  const taskOwner = (p, metric) => metric.category === floor ? '后台HRBP' : owner(p);
+  const taskStatus = x => x.r.manual[x.m.id] ? '已确认' : taskOwner(x.p, x.m) ? '待确认' : assignPending;
   const btn = (a, id, t, off = false) =>
       `<button type="button" class="pa-link" data-pr-${a}="${e(id)}" ${off ? 'disabled' : ''}>${e(t)}</button>`,
     tag = (t) => `<span class="pa-tag">${e(t)}</span>`,
@@ -31,7 +34,7 @@
       !['小区', '1线员工'].includes(c.role) || p.id === window.PFIdentity?.employeeId()),
     records = (c) =>
       scoped(c).map((p) => {
-        const pl = window.PerfPlans.forPerson(c.db, c.month, p.id);
+        const pl = window.PerfPlans.forPerson(c.db, c.month, p.id, c);
         if (!pl) return { p };
         const key = JSON.stringify([c.month, pl.id, pl.version || 1, p.id]);
         let store = (c.db.resultCases ||= {});
@@ -48,21 +51,21 @@
                       ? 0
                       : Math.round((+m.target || 50) * (n === 11 ? 1.22 : 0.94 + (n % 8) * 0.05));
               }
-            if (p.id === 'E011' || p.id === 'E004') {
+            if ((p.id === 'E011' || p.id === 'E004') && owner(p)) {
               for (const m of pl.metrics) {
                 if (m.category === behavior)
                   r.manual[m.id] = {
                     score: +m.manualScore.max,
                     why: '示例：协作与服务记录完整',
                     at: '演示初始确认',
-                    by: owner(p),
+                    by: taskOwner(p, m),
                   };
                 if (m.category === penalty || (m.category === floor && !m.protection))
                   r.manual[m.id] = {
                     apply: false,
                     why: '示例：本期无触发记录',
                     at: '演示初始确认',
-                    by: owner(p),
+                    by: taskOwner(p, m),
                   };
               }
               const fixed = pl.metrics.some(m => m.fixedMetric);
@@ -160,6 +163,7 @@
         target = fixedReading.target;
       }
       try {
+        if (!t && [behavior, penalty].includes(m.category) && !owner(x.p)) throw Error(assignPending);
         if (m.category === base || m.category === behavior) {
           if (!finite(m.weight) || +m.weight <= 0) throw Error('权重异常');
           weight += +m.weight;
@@ -335,7 +339,8 @@
         };
         const confirmed = x.r.manual[token];
         if (!confirmed) {
-          reason = '待' + owner(x.p) + '确认规则扣罚';
+          const approver = owner(x.p);
+          reason = approver ? '待' + approver + '确认规则扣罚' : assignPending;
           audit.status = 'pendingApproval';
           audit.reason = reason;
           audit.after = audit.before;
@@ -592,7 +597,7 @@
       fields = [
         ['biz', '业务线', (x) => x.p.biz],
         ['org', '区域', (x) => x.p.org],
-        ['scope', '组织层级', (x) => x.p.scope],
+        c.role === '区域总' ? ['district', '小区', x => x.p.district] : ['scope', '组织层级', (x) => x.p.scope],
         ...extra,
       ],
       current = filterState.get(key) || {};
@@ -929,13 +934,13 @@
     const raw = records(c).map((x) => ({ ...x, status: x.pl ? calc(x).reason || '已取数' : '未下发方案' })),
       f = filtered(c, 'tracking', raw, [['status', '办理状态', (x) => x.status]]);
     bindDetails(c, 'tracking');
-    const hs = ['员工', '业务线', '区域 / 门店', '岗位', '已计分 / 基础项', '当前状态'],
+    const hs = ['员工', '业务线', c.role === '区域总' ? '所属小区' : '区域 / 门店', '岗位', '已计分 / 基础项', '当前状态'],
       rows = f.data.map((x) => {
         const a = calc(x);
         return [
           x.p.name,
           x.p.biz,
-          x.p.store || x.p.org,
+          c.role === '区域总' ? x.p.district : x.p.store || x.p.org,
           x.p.job,
           x.pl
             ? a.ds.filter((d) => d.m.category === base && finite(d.score)).length +
@@ -983,30 +988,30 @@
           rows.push({ ...x, m: r.task, i: r.task.id });
     const f = filtered(c, 'tasks', rows, [
       ['cat', '项目分类', (x) => x.m.category],
-      ['state', '办理状态', (x) => (x.r.manual[x.m.id] ? '已确认' : '待确认')],
+      ['state', '办理状态', taskStatus],
     ]);
     c.on('[data-pr-handle]', 'click', (_, el) => {
       const [id, i] = JSON.parse(el.dataset.prHandle);
       manual(c, id, i);
     });
-    const hs = ['考核对象', '组织', '项目', '类别', '确认人', '确认结果', '状态'],
+    const hs = ['考核对象', c.role === '区域总' ? '所属小区' : '组织', '项目', '类别', '确认人', '确认结果', '状态'],
       data = f.data.map((x) => {
         const t = x.r.manual[x.m.id];
         return [
           x.p.name,
-          x.p.store || x.p.org,
+          c.role === '区域总' ? x.p.district : x.p.store || x.p.org,
           x.m.name,
           x.m.category,
-          x.m.category === floor ? '后台HRBP' : owner(x.p),
+          taskOwner(x.p, x.m) || assignPending,
           !t ? '—' : x.m.category === behavior ? fmt(t.score) + ' 分' : t.apply ? '适用' : '不适用',
-          t ? '已确认' : '待确认',
+          taskStatus(x),
         ];
       });
     return (
       f.box +
       card(
         '综合评价与扣罚',
-        note('1+N 组织由后台业务老师确认，区域绩效由区域总确认。评价窗口：' + c.windowText('evaluation')) +
+        note((c.role === '区域总' ? '办理所辖小区受评人的综合评价与扣罚。' : '门店一线由后台业务老师确认，小区受评人由所属区域总确认。区域人员归属不明时，办理人待核对。') + '评价窗口：' + c.windowText('evaluation')) +
           table(
             [...hs, '操作'],
             data.map((row, i) => {
@@ -1030,13 +1035,14 @@
   }
   function results(c) {
     const personal = c.role === '小区';
+    const districtView = c.role === '区域总';
     const raw = records(c)
         .filter((x) => x.pl && (!personal || ['已发布', '已归档'].includes(x.r.state)))
         .map((x) => ({ ...x, status: x.r.state })),
       f = filtered(c, 'results', raw, [['state', '结果状态', (x) => x.status]]),
       groups = new Map();
     for (const x of f.data) {
-      const org = x.p.scope === '区域中台' ? x.p.org : x.p.store;
+      const org = districtView ? x.p.district : x.p.scope === '区域中台' ? x.p.org : x.p.store;
       if (!org) continue;
       const key = x.p.scope + '|' + org;
       if (!groups.has(key)) groups.set(key, { scope: x.p.scope, title: org, xs: [] });
@@ -1072,7 +1078,7 @@
     });
     const hs = [
         '结果层级',
-        '区域 / 门店',
+        districtView ? '所属小区' : '区域 / 门店',
         '考核人数',
         '待月结',
         '已核对',
@@ -1087,7 +1093,7 @@
           .map(calc)
           .filter((v) => v.value != null);
         return [
-          g.scope === '区域中台' ? '区域' : '门店',
+          districtView ? '小区' : g.scope === '区域中台' ? '区域' : '门店',
           g.title,
           g.xs.length,
           ...['待月结', '已核对', '已发布', '已归档'].map(
@@ -1103,8 +1109,8 @@
       const a = calc(x);
       return [
         c.month,
-        x.p.scope === '区域中台' ? '区域' : '门店',
-        x.p.store || x.p.org,
+        districtView ? '小区' : x.p.scope === '区域中台' ? '区域' : '门店',
+        districtView ? x.p.district : x.p.store || x.p.org,
         x.p.id,
         x.p.name,
         x.p.job,
@@ -1114,7 +1120,7 @@
       ];
     });
     const personColumns = [
-      '考核月份', '层级', '区域 / 门店', '工号', '姓名', '岗位', '最终绩效系数', '扣罚金额（元）', '办理状态',
+      '考核月份', '层级', districtView ? '所属小区' : '区域 / 门店', '工号', '姓名', '岗位', '最终绩效系数', '扣罚金额（元）', '办理状态',
     ];
     const exportButton = exports(c, '绩效结果', personColumns, out);
     if (personal) {
@@ -1132,7 +1138,7 @@
     return (
       f.box +
       card(
-        '区域及门店绩效结果',
+        districtView ? '所辖小区绩效结果' : '区域及门店绩效结果',
         note('系数区间和扣罚合计仅统计已核对、已发布或已归档人员。') +
           table(
             [...hs, '操作'],
@@ -1206,7 +1212,7 @@
     counts: (c) => {
       const xs = records(c).filter((x) => x.pl);
       return {
-        pendingTasks: xs.reduce(
+        pendingTasks: xs.filter(x => !locked(x)).reduce(
           (n, x) =>
             n +
             [...x.pl.metrics, ...(calc(x).rules || []).map((z) => z.task).filter(Boolean)].filter(

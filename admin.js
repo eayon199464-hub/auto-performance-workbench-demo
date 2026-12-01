@@ -142,16 +142,21 @@
   }
   function roster(month) {
     return window.pfRoster(month).map((person) => {
-      const region = person.org.replace(/大区$/, '');
-      // Both sample stores report to the first district in their respective region.
-      const district = person.store ? region + '一区' : '';
-      return { ...person, district };
+      const region = typeof person.org === 'string' ? person.org.replace(/大区$/, '') : '';
+      return { ...person, district: person.district ?? (person.store && region ? region + '一区' : '') };
     });
+  }
+  function isDistrictSubject(person) {
+    return Boolean(person?.id) && person.scope === '区域中台' && person.performanceOrgLevel === '小区' &&
+      !person.store && typeof person.org === 'string' && Boolean(person.org.trim()) &&
+      !['未知', '未知大区', '未分配', '—'].includes(person.org.trim()) &&
+      typeof person.district === 'string' && Boolean(person.district.trim()) &&
+      !['未知', '未知小区', '未分配', '—'].includes(person.district.trim());
   }
   function visible(person) {
     switch (session.role) {
       case '区域总':
-        return person.org === scopeNames['区域总'];
+        return isDistrictSubject(person) && person.org === scopeNames['区域总'];
       case '1+N店长':
         return person.store === scopeNames['1+N店长'];
       case '小区':
@@ -361,19 +366,18 @@
     mine: '查看本人方案、结果与申诉',
   };
   function home(ctx) {
-    const ids = new Set(ctx.visiblePeople.map((person) => person.id));
+    const recipients = p => window.PerfPlans.visibleRecipients(ctx, p);
     const planRows = (ctx.db.plans || []).filter(
       (p) =>
         p.month === ctx.month &&
         p.status !== '历史版本' &&
         (ctx.role === '后台HRBP' ||
-          (p.status === '已下发' && (p.people || []).some((person) => ids.has(person.id)))),
+          (p.status === '已下发' && recipients(p).length > 0)),
     );
     const work = window.PerfResultsAdmin.counts(ctx);
     const released = planRows.filter((p) => p.status === '已下发');
     const personal = permitted('mine');
-    const notified = new Set(released.flatMap((p) =>
-      (p.people || []).filter((person) => ids.has(person.id)).map((person) => person.id)));
+    const notified = new Set(released.flatMap(p => recipients(p).map(person => person.id)));
     const stats = [
       ['应考人员', ctx.visiblePeople.length, personal ? 'mine' : 'tracking'],
       ...(personal ? [['我的已下发方案', released.length, 'mine']] : [
@@ -403,7 +407,7 @@
       '</div><section class="pa-card"><div class="pa-toolbar"><h2 class="pa-title">绩效办理</h2><span class="pa-subtle">' +
       esc(personal && ctx.visiblePeople.length
         ? ctx.visiblePeople[0].name + ' · ' + ctx.visiblePeople[0].id + ' · 仅本人'
-        : scopeNames[ctx.role]) +
+        : ctx.role === '区域总' ? scopeNames[ctx.role] + ' · 所辖小区受评人' : scopeNames[ctx.role]) +
       '</span></div><div class="pa-scroll"><table class="pa-table"><thead><tr><th>业务事项</th><th>办理内容</th><th>操作</th></tr></thead><tbody>' +
       actions
         .map((key) => {
@@ -413,9 +417,12 @@
               ctx.role === '后台业务老师'
                 ? '确认 1+N 组织综合评价与扣罚'
                 : ctx.role === '区域总'
-                  ? '办理本区域综合评价与扣罚'
+                  ? '办理所辖小区受评人的综合评价与扣罚'
                   : '查看评价与扣罚办理进度';
           if (key === 'plans' && ctx.role === '后台HRBP') text = '配置岗位目标和权重，按人员名单下发';
+          if (ctx.role === '区域总') {
+            text = { plans: '查看所辖小区受评人的岗位方案', tracking: '跟踪所辖小区受评人的指标完成情况', results: '查看所辖小区受评人的绩效结果' }[key] || text;
+          }
           if (ctx.role === '小区') {
             text = { plans: '查看本人的岗位方案', tracking: '查看本人的指标完成情况', results: '查看本人已发布的绩效结果' }[key] || text;
           }
@@ -538,8 +545,9 @@
       role,
       libraryTab: session.libraryTab,
       root,
-      people,
+      people: role === '区域总' ? visiblePeople : people,
       visiblePeople,
+      canSeePerson: visible,
       planNoticeId: session.planNoticeId,
       esc,
       modal,
@@ -693,7 +701,7 @@
   document.addEventListener('performance-rule-update', () => {
     if (!session.dialog) refresh();
   });
-  window.PerfAdmin = { mount, isAdminRoute, close };
+  window.PerfAdmin = { mount, isAdminRoute, close, isDistrictSubject };
   window.addEventListener('storage', (e) => {
     if (e.key !== storageKey || !isAdminRoute(location.hash.slice(1))) return;
     refresh();

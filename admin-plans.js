@@ -6,9 +6,10 @@
   const fixedMetrics = () => window.PerfFixedPool.list();
   // db.metrics[]: id,name,category,biz,scope,jobs[],definition,source,algorithm,target,bands,manualScore:{min,max,base,criteria}.
   // Published plan versions carry the notification recipients in people and its time in releasedAt.
-  api.forPerson = (db, month, personId) =>
+  api.forPerson = (db, month, personId, context) =>
     (db.plans || []).find(
-      (p) => p.status === '已下发' && p.month === month && p.people?.some((x) => x.id === personId),
+      (p) => p.status === '已下发' && p.month === month &&
+        (context?.role === '区域总' ? scoped(context, p) : p.people)?.some((x) => x.id === personId),
     );
   api.versionsForPerson = (db, month, personId) =>
     (db.plans || []).filter((p) => p.month === month && ['已下发', '历史版本'].includes(p.status) &&
@@ -46,9 +47,8 @@
     input = (name, v = '', extra = '') => `<input name="${name}" value="${e(v)}" ${extra}>`,
     footer = (t) =>
       `<p class="pa-error" role="alert"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button class="pa-primary" type="submit">${t}</button></footer>`,
-    grp = (p) => [p.biz, p.org, p.scope, p.job].join(' / '),
-    low = (p) => (p.scope === '区域中台' ? '区域总' : '后台业务老师');
-  const ui = { library: { page: 1, filters: {} }, plans: { page: 1, filters: {} } };
+    grp = (p) => [p.biz, p.org, p.scope, p.job].join(' / ');
+  const ui = { library: { page: 1, filters: {} }, plans: { page: 1, filters: {} }, districtPlans: { page: 1, filters: {} } };
   function compatible(m, p) {
     return (
       (!m.biz || m.biz === un || m.biz === p.biz) &&
@@ -527,7 +527,7 @@
           month,
           status: active ? '已下发' : '草稿',
           metrics,
-          people: rows.map(({ id, name }) => ({ id, name })),
+          people: rows.map(recipientSnapshot),
           version: 1,
           releasedAt: active ? '演示初始下发' : '',
           createdBy: '后台HRBP',
@@ -550,7 +550,7 @@
       db.plans.push({
         id: 'fixed-plan-' + month + '-' + person.id, title: person.job + '月度绩效方案', month,
         biz: person.biz, org: person.org, scope: person.scope, job: person.job,
-        status: issued ? '已下发' : '草稿', people: recipients.map(({id, name}) => ({id, name})),
+        status: issued ? '已下发' : '草稿', people: recipients.map(recipientSnapshot),
         metrics: [{...window.PerfFixedPool.snapshot(metric), weight:100}], version: 1,
         createdBy: '后台HRBP', releasedAt: issued ? '演示初始下发' : '', demo: true,
       });
@@ -590,7 +590,7 @@
             ? String(m.name || m.title).includes(v)
             : key === 'job'
               ? !m.jobs?.length || m.jobs.includes(v)
-              : m[key] === v),
+              : key === 'district' ? m.districts?.includes(v) : m[key] === v),
       ),
     );
   }
@@ -1061,10 +1061,25 @@
       )
     );
   }
-  function scoped(c, p) {
-    const ids = new Set(c.visiblePeople.map((x) => x.id));
-    return (p.people || []).filter((x) => ids.has(x.id));
+  function recipientSnapshot({ id, name, org, scope, performanceOrgLevel, district, store }) {
+    return { id, name, org, scope, performanceOrgLevel, district, store };
   }
+  function scoped(c, p) {
+    const roster = new Map(c.visiblePeople.map(person => [person.id, person]));
+    const districts = c.role === '区域总' ? new Set(c.visiblePeople.map(person => person.district)) : null;
+    return (p.people || []).filter(snapshot => {
+      const person = roster.get(snapshot.id);
+      if (!person) return false;
+      if (c.role !== '区域总') return true;
+      if (p.org !== person.org || p.scope !== '区域中台' || p.store) return false;
+      if (p.performanceOrgLevel != null && p.performanceOrgLevel !== '小区') return false;
+      if ((p.district != null && !districts.has(p.district)) ||
+          (snapshot.district != null && !districts.has(snapshot.district))) return false;
+      // Early versions saved only id/name. Check any stored assignment as well as the monthly roster.
+      return c.canSeePerson({ ...person, ...snapshot });
+    });
+  }
+  api.visibleRecipients = scoped;
   function protectionSummary(m) {
     return window.PerfRuleEditor.protectionRows(m.protection).slice(1).map(pair => pair.join('：')).join('；');
   }
@@ -1088,12 +1103,13 @@
       )
       .join('');
     return `<p class="pa-note">${e([p.month, p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${table(['指标', '分类', '权重', '计分口径'], data)}<h3>下发记录</h3>${table(
-        ['接收人员', '人员编号', '下发状态'],
+        ['接收人员', '人员编号', ...(c.role === '区域总' ? ['所属小区'] : []), '下发状态'],
         scoped(c, p)
           .map((x) =>
             row([
               e(x.name),
               e(x.id),
+              ...(c.role === '区域总' ? [e(x.district ?? c.visiblePeople.find(person => person.id === x.id)?.district)] : []),
               p.status === '草稿' ? '待下发' : '已下发',
             ]),
           )
@@ -1101,7 +1117,8 @@
       )}<p class="pa-note">下发时间：${e(p.releasedAt || '—')}</p>`;
   }
   function planDetail(c, p) {
-    if (p) c.modal(p.title, planBody(c, p));
+    if (p && (c.role !== '区域总' || (['已下发', '历史版本'].includes(p.status) && scoped(c, p).length)))
+      c.modal(p.title, planBody(c, p));
   }
   api.personalPlanBody = (c, planId) => {
     const personId = window.PFIdentity?.employeeId();
@@ -1280,7 +1297,7 @@
               priorId: rev ? orig.id : orig?.priorId,
               people: participants()
                 .filter((p) => list.includes(p.id))
-                .map(({ id, name }) => ({ id, name })),
+                .map(recipientSnapshot),
               metrics: clone(items),
               updatedAt: now(),
               createdBy: c.role,
@@ -1389,19 +1406,27 @@
     );
   }
   pages.plans = (c) => {
-    const s = ui.plans,
+    const districtView = c.role === '区域总';
+    const key = districtView ? 'districtPlans' : 'plans';
+    const s = ui[key],
       all = c.db.plans.filter(
-        (p) => p.month === c.month && (HR(c) || (p.status !== '草稿' && scoped(c, p).length)),
-      ),
-      filters = filterBox(c, 'plans', [
+        (p) => p.month === c.month && (HR(c) || (p.status !== '草稿' &&
+          (!districtView || ['已下发', '历史版本'].includes(p.status)) && scoped(c, p).length)),
+      ).map(p => {
+        if (!districtView) return p;
+        const people = scoped(c, p);
+        const districts = unique(people.map(x => x.district ?? c.visiblePeople.find(v => v.id === x.id)?.district));
+        return { ...p, people, districts };
+      }),
+      filters = filterBox(c, key, [
         ['name', '方案名称'],
         ['biz', '业务线', unique(c.visiblePeople.map((x) => x.biz))],
         ['org', '组织', unique(c.visiblePeople.map((x) => x.org))],
-        ['scope', '层级', unique(c.visiblePeople.map((x) => x.scope))],
-        ['status', '方案状态', ['草稿', '已下发', '历史版本']],
+        districtView ? ['district', '小区', unique(all.flatMap(p => p.districts))] : ['scope', '层级', unique(c.visiblePeople.map((x) => x.scope))],
+        ['status', '方案状态', districtView ? unique(all.map(p => p.status)) : ['草稿', '已下发', '历史版本']],
       ]),
       rows = validRows(all, s),
-      nav = pg(c, 'plans', rows.length),
+      nav = pg(c, key, rows.length),
       find = (el) => all.find((p) => p.id === el.value || Object.values(el.dataset).includes(p.id)),
       canRelease = allowed(c, 'release'),
       canEdit = allowed(c, 'config');
@@ -1423,8 +1448,10 @@
     if (c.role !== '小区') c.on('[data-p-export]', 'click', () =>
       c.csv(
         '岗位方案-' + c.month,
-        ['月份', '方案', '岗位', '组织', '人数', '状态'],
-        rows.map((p) => [p.month, p.title, p.job, p.org, scoped(c, p).length, p.status]),
+        ['月份', '方案', '岗位', '组织', ...(districtView ? ['所属小区', '可见接收人员'] : []), '人数', '状态'],
+        rows.map((p) => [p.month, p.title, p.job, p.org,
+          ...(districtView ? [p.districts.join('、'), p.people.map(x => x.name).join('、')] : []),
+          scoped(c, p).length, p.status]),
       ),
     );
     const stats = [
