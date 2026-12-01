@@ -98,14 +98,15 @@
     action: { type: 'set', value: { value: 1 } },
   });
   const cond = () => ({ left: { field: '' }, op: 'eq', right: { value: '' } });
-  const blank = (metricId) => ({
+  const blank = (metricId, startWithFormula) => ({
     version: 1,
     scope: metricId ? 'metric' : 'total',
     order: 10,
     fields: [],
     branches: [
       metricId
-        ? { ...branch(), label: '直接计算', when: null, action: { type: 'set', value: { field: '' } } }
+        ? { ...branch(), label: '直接计算', when: null, action: { type: 'set',
+            value: startWithFormula ? { op: 'div', args: [{field: ''}, {field: ''}] } : {field: ''} } }
         : { ...branch(), when: { all: [cond()] } },
     ],
     onNoMatch: 'skip',
@@ -501,7 +502,7 @@
             targetKey,
             metric.targetMode === 'fixed' ? metric.target : undefined,
           )) ||
-        blank(metricId),
+        blank(metricId, Boolean(arg.compareMetric)),
     );
     r.rule.scope = metricId ? 'metric' : 'total';
     r.rule.fields ||= [];
@@ -517,7 +518,7 @@
     const draw = () => {
       if (reusePicker.path && window.PerfRuleReuse)
         reusePicker.options = window.PerfRuleReuse.choices(list(), r);
-      const jobs = jobsForBusiness(c, r.biz, r.jobs),
+      const jobs = uniq([...jobsForBusiness(c, r.biz, r.jobs), ...(r.jobs || [])]),
         fields = fieldsUsed(r.rule);
       const branches = r.rule.branches
         .map((b, i) => {
@@ -595,7 +596,7 @@
         label('生效终止月（可留空）', inp('effectiveTo', r.effectiveTo, 'month')) +
         '</div><h3>计分规则</h3><p class="pa-note">' +
         (metricId
-          ? '选择“读取业务字段”，系统会取该考核对象当月的值。选择“计算式”可用实际销量 ÷ 已下发的销量目标计算系数，选择“固定值”则直接使用填写的系数。'
+          ? '选择“计算式”后，设置运算方式，并为每一项选择业务字段、固定值或另一条计算式。需要按条件计分时，可添加分支。'
           : '系统按顺序判断条件，采用首个符合条件的结果。“直接使用此结果作为绩效系数”会替换原系数，“系数保底至”会保留较高值。') +
         '</p>' +
         branches +
@@ -723,9 +724,18 @@
       } else return;
       if (redraw && !ds.reBind && !ds.reVal && !ds.reList && !('reJob' in ds)) draw();
     };
-    c.modal(metricId ? '指标计分规则' : '全局规则配置', '<div class="re-root"></div>', (d) => {
+    const switcher = arg.compareMetric ? window.PerfMetricMode.controls() : '';
+    c.modal(metricId ? '指标计分规则' : '全局规则配置', switcher + '<div class="re-root"></div>', (d) => {
       panel = d.querySelector('.re-root');
       draw();
+      if (arg.compareMetric) {
+        const opened = JSON.stringify(r);
+        d.querySelector('[data-pool-mode]:enabled').onclick = () => {
+          if (saving) return;
+          if (JSON.stringify(r) !== opened && !window.confirm('尚有未保存的公式修改。放弃修改并切换到固定公式？')) return;
+          window.PerfMetricMode.switchMode(c, arg.compareMetric);
+        };
+      }
       panel.oninput = (ev) => update(ev.target);
       panel.onchange = (ev) => update(ev.target, true);
       panel.onclick = async (ev) => {

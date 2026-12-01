@@ -110,6 +110,10 @@
       source: [...new Set(def.inputs.map(f => f.source))].join('、') || '取数范围待核实',
       status: def.rule.kind === 'unresolved' ? '待核对' : '可选用' };
   }));
+  const businessFields = freeze(metrics.filter(m => m.category === base).flatMap(m => {
+    const grain = m.id === 'fixed-store-sales' ? '门店' : m.scope === regional ? '区域' : '人员';
+    return m.inputs.map(f => ({...f, type: f.type || 'number', biz: m.biz, grain, availability: '待接入'}));
+  }));
   const get = id => metrics.find(m => m.id === id);
   const resolve = m => typeof m === 'string' ? get(m) : m;
   function snapshot(m) { return JSON.parse(JSON.stringify(resolve(m))); }
@@ -205,5 +209,5 @@
     const values = Object.fromEntries(m.inputs.map((f,i) => [f.key, sample[i]]));
     return { ...evaluate(m, values, { score: values.manualScore }), exampleLabel: '匿名口径示例', period: exampleMonth };
   }
-  return { metrics, list: () => metrics, get, snapshot, example, calculate };
+  return { metrics, businessFields, list: () => metrics, get, snapshot, example, calculate };
 });

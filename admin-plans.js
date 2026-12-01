@@ -151,7 +151,7 @@
     const versions = window.PerfRuleStore?.versions?.() || [];
     return versions.filter((v) => v.metricId === m.id).sort((a, b) => b.version - a.version)[0];
   }
-  function openCustom(c, m, template) {
+  function openCustom(c, m, template, compareMetric = '') {
     if (fixedMode()) return;
     if (!allowed(c, 'config') || !window.PerfRuleEditor || !window.PerfRuleStore) return;
     const previous = versionOfMetric(m);
@@ -172,9 +172,10 @@
     window.PerfRuleEditor.open(
       c,
       previous
-        ? { metricId: m.id, ruleId: previous.id }
+        ? { metricId: m.id, ruleId: previous.id, compareMetric }
         : {
             metricId: m.id,
+            compareMetric,
             template,
             name: m.name + '计分规则',
             month: c.month,
@@ -876,6 +877,19 @@
       editMetric(c, null, window.PerfMetricBindings.exampleMetric()),
     );
   const pages = (window.PerfAdminPages ||= {});
+  api.openComparison = (c, metric) => {
+    if (fixedMode()) return window.PerfFixedPoolUI.show(c, metric);
+    if (!allowed(c, 'config')) return c.toast('当前月份的方案配置窗口已关闭。');
+    const id = 'config-' + metric.id;
+    const jobs = [...metric.jobs].sort().join('|');
+    const existing = c.db.metrics.find(m => m.id === id) || c.db.metrics.find(m =>
+      m.name === metric.name && m.category === metric.category && m.biz === metric.biz &&
+      m.scope === metric.scope && [...(m.jobs || [])].sort().join('|') === jobs);
+    const {name, category, biz, scope, definition} = metric;
+    const preset = {id, name, category, biz, scope, definition, jobs: [...metric.jobs]};
+    if (category === C[0]) return openCustom(c, existing || preset, null, metric.id);
+    editMetric(c, existing, {...preset, manualScore: metric.manualScore, protection: metric.protection});
+  };
   function fixedJobChoices(c, biz) {
     const people = c.visiblePeople.filter(p => !biz || biz === un || p.biz === biz);
     return unique([...people.map(p => p.job), ...fixedMetrics().filter(m => !biz || m.biz === biz || m.biz === un).flatMap(m => m.jobs || [])]);
@@ -896,12 +910,14 @@
       ['指标名称', '指标分类', '业务线', '适用层级', '适用岗位', '指标口径', '操作'],
       rows.slice((s.page - 1) * 12, s.page * 12).map(m => row([
         e(m.name), e(m.category), e(m.biz), e(m.scope), e(m.jobs?.join('、') || '全部岗位'),
-        e(m.status === '可选用' ? m.formula : '待核对'), button('fixed-detail', '查看口径与示例', 'pa-link', m.id),
+        e(m.status === '可选用' ? m.formula : '待核对'), button('fixed-detail', '查看指标口径', 'pa-link', m.id),
       ])).join(''),
     ) + '</div>' + pager);
   }
   pages.library = (c) => {
-    if (fixedMode()) return fixedMetricList(c);
+    const switcher = window.PerfMetricMode.controls();
+    c.on('[data-pool-mode]:enabled', 'click', () => window.PerfMetricMode.switchMode(c));
+    if (fixedMode()) return switcher + fixedMetricList(c);
     const tabs = [
       ['metrics', '指标列表'],
       ['rules', '计分规则'],
@@ -924,7 +940,7 @@
         .join('') +
       storage +
       '</nav>';
-    return navigation + (active === 'metrics' ? metricList(c) : window.PerfRuleEditor.libraryPanel(c));
+    return switcher + navigation + (active === 'metrics' ? metricList(c) : window.PerfRuleEditor.libraryPanel(c));
   };
   function metricList(c) {
     const s = ui.library,

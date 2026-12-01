@@ -357,7 +357,7 @@
     '1线员工': '仅本人',
   };
   const mainActions = {
-    library: fixedPool ? '查看指标公式、取值来源与当期结果' : '维护指标、计分规则和业务字段',
+    library: fixedPool ? '查看指标公式、定义和适用范围' : '维护指标、计分规则和业务字段',
     plans: '查看岗位方案与下发记录',
     tracking: '查看业务值和达成情况',
     tasks: '办理综合评价与扣罚',
@@ -605,6 +605,11 @@
     });
     if (page === 'home') session.options.bindLegacyHome?.(month, role, refresh);
     document.title = menus[page] + ' · 综合绩效运营平台';
+    if (!waiting && page === 'library' && session.compareMetricId) {
+      const metric = window.PerfFixedPool.get(session.compareMetricId);
+      session.compareMetricId = '';
+      if (metric) window.PerfPlans.openComparison(ctx, metric);
+    }
     if (!waiting && session.showSalesCatalog && page === 'library') {
       session.showSalesCatalog = false;
       window.PerfSalesLibrary?.open(ctx);
@@ -642,6 +647,7 @@
     const [path, query] = raw.split('?');
     const [group, sub] = path.split('/');
     const params = new URLSearchParams(query);
+    session.compareMetricId = sub === 'library' ? params.get('compare') : '';
     if (!session.role) {
       const saved = readSession('performance.admin.role');
       session.role = roles.includes(saved) ? saved : previousRoles[options.persona] || '后台HRBP';

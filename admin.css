@@ -874,22 +874,42 @@
 .pa-fixed-catalog .pa-table td:nth-child(6) {
   min-width: 14em;
 }
-.pa-modal .pa-fixed-detail .pa-stats {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
-  margin: 12px 0;
+.pa-pool-switch {
+  display: inline-flex;
+  max-width: 100%;
+  align-self: flex-start;
+  margin-bottom: 14px;
+  padding: 3px;
+  border: 1px solid #ccd5e3;
+  border-radius: 6px;
+  background: #f4f6fa;
 }
-.pa-fixed-detail .pa-form-grid {
-  margin-bottom: 10px;
+.pa-pool-switch button {
+  min-height: 34px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #33465f;
+  font: inherit;
+  cursor: pointer;
 }
-.pa-fixed-detail [data-fixed-values] {
-  margin-top: 8px;
+.pa-pool-switch button[aria-pressed="true"] {
+  background: #2154e8;
+  color: #fff;
+  opacity: 1;
+  cursor: default;
+}
+.pa-pool-switch button:enabled:hover {
+  background: #e1e9fa;
+}
+.pa-pool-switch button:focus-visible {
+  outline: 2px solid #2154e8;
+  outline-offset: 1px;
 }
 .pa-modal .pa-fixed-detail > .pa-scroll:first-child .pa-table :is(th, td) {
   padding: 6px 12px;
 }
 .pa-modal .pa-fixed-detail > .pa-scroll:first-child .pa-table td:first-child {
   min-width: 7.5em;
-}
-.pa-fixed-detail h3 {
-  margin: 14px 0 8px;
 }

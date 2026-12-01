@@ -1,8 +1,8 @@
 /* Shared configuration validation for the offline demo and the local rules service. */
 (function (root, create) {
-  if (typeof module === 'object' && module.exports) module.exports = create(require('./rule-engine.js'), require('./metric-bindings.js'));
-  else root.PerfRuleModel = create(root.PerfRuleEngine, root.PerfMetricBindings);
-})(globalThis, function (engine, bindings) {
+  if (typeof module === 'object' && module.exports) module.exports = create(require('./rule-engine.js'), require('./metric-bindings.js'), require('./fixed-metrics.js'));
+  else root.PerfRuleModel = create(root.PerfRuleEngine, root.PerfMetricBindings, root.PerfFixedPool);
+})(globalThis, function (engine, bindings, fixedPool) {
   'use strict';
   const types = ['number', 'date', 'text', 'enum', 'boolean'];
   const month = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -34,6 +34,7 @@
   function fields(s, catalog) {
     const items = new Map();
     for (const f of [...builtins, ...(bindings?.sourceFields || []), ...catalog, ...s.fields]) items.set(f.key, f);
+    for (const f of fixedPool?.businessFields || []) if (!items.has(f.key)) items.set(f.key, f);
     return [...items.values()];
   }
   function subject(f, p) {
