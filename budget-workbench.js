@@ -106,20 +106,36 @@
       '">' + (detail ? '收起复盘' : '查看复盘') + '</button>' : '') + '</div>' + detail + '</section>';
   }
 
-  function render(s) {
-    if (s.role === '一线员工') return '';
+  function report(s) {
+    if (!window.BPortal.canAccess(s)) return null;
     const d = window.BPortal.dashboard(s);
     if (!d) return '';
     const jobsById = new Map(d.catalog.map(job => [job.id, job]));
     const records = d.centers.map(center => organizationFigures(center, d, jobsById)).filter(Boolean);
-    return '<div id="bb-workbench">' + expenses(d, records) + review(d, records) + '</div>';
+    return {d, records};
+  }
+
+  function render(s, page = '') {
+    const data = report(s);
+    if (!data) return '';
+    const {d, records} = data;
+    if (page === 'review' && view.reportEntry !== [d.actor, s.month, page].join('/')) view.reviewOpen = true;
+    view.reportEntry = [d.actor, s.month, page].join('/');
+    return '<div id="bb-workbench">' + (page === 'review' ? '' : expenses(d, records)) +
+      (page === 'expenses' ? '' : review(d, records)) + '</div>';
+  }
+
+  function summary(s) {
+    const data = report(s);
+    if (!data) return null;
+    return {cost: aggregate(data.records, 'cost'), cumulative: aggregate(data.records, 'cumulative')};
   }
 
   function bind(s, refresh) {
     const root = document.querySelector('#bb-workbench');
     if (!root) return;
     const dimension = root.querySelector('#bb-dimension');
-    dimension.onchange = () => { view.dimension = dimension.value; refresh(); };
+    if (dimension) dimension.onchange = () => { view.dimension = dimension.value; refresh(); };
     const toggle = root.querySelector('#bb-review-toggle');
     if (toggle) toggle.onclick = () => { view.reviewOpen = !view.reviewOpen; refresh(); };
     const picker = root.querySelector('#bb-review-center');
@@ -129,5 +145,5 @@
       if (c) window.BCycle.bind(c, 'review');
     }
   }
-  window.BWorkbench = { render, bind };
+  window.BWorkbench = { render, bind, summary };
 })();

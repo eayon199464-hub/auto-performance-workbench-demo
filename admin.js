@@ -64,6 +64,8 @@
     tabs: [],
     view: 'home',
     libraryTab: 'metrics',
+    libraryCategory: '',
+    overviewDemo: false,
     planNoticeId: '',
     root: null,
     options: null,
@@ -79,8 +81,11 @@
   const permitted = (page) => scopes[session.role]?.includes(page);
   const pathname = (page) => (page === 'home' ? 'home' : 'performance/' + (page === 'plans' ? 'jobs' : page));
   const workspacePath = (page) =>
+    page === 'home' && session.overviewDemo ? 'home?preview=all' :
     page === 'library' && session.libraryTab !== 'metrics'
       ? pathname(page) + '?tab=' + session.libraryTab
+      : page === 'library' && session.libraryCategory
+        ? pathname(page) + '?category=' + encodeURIComponent(session.libraryCategory)
       : page === 'mine' && session.planNoticeId
         ? pathname(page) + '?plan=' + encodeURIComponent(session.planNoticeId)
         : pathname(page);
@@ -387,90 +392,73 @@
     小区: '仅本人',
     '1线员工': '仅本人',
   };
-  const mainActions = {
-    library: fixedPool ? '查看指标公式、定义和适用范围' : '维护指标、计分规则和业务字段',
-    plans: '查看岗位方案与下发记录',
-    tracking: '查看业务值和达成情况',
-    tasks: '办理综合评价与扣罚',
-    results: '查询区域及门店绩效',
-    calendar: '设置各环节办理时间',
-    mine: '查看本人方案、结果与申诉',
-  };
+  const homeModes = {roleHref:'#home', allHref:'#home?preview=all'};
+  const demoRoles = {hrbp:'后台HRBP', business:'后台业务老师', employee:'1线员工', region:'区域总'};
+  const commissionCatalogueHref = '#performance/library?category=' + encodeURIComponent('提成');
+  function demoLink(link, slug, month) {
+    const [path, query] = link.href.slice(1).split('?');
+    const params = new URLSearchParams(query);
+    params.set('month', month);
+    return {name:link.name, role:demoRoles[slug], href:'#demo/' + slug + '/' + path + '?' + params};
+  }
+  function demoDirectory(ctx) {
+    const month = ctx.month;
+    const performanceRoles = {library:'hrbp',plans:'hrbp',tracking:'region',tasks:'business',results:'hrbp',calendar:'hrbp',mine:'employee'};
+    const links = Object.entries(performanceRoles).map(([key,role]) =>
+      demoLink({name:key === 'library' ? '绩效指标池' : menus[key],href:'#' + pathname(key)},role,month));
+    const main = {id:'performance', title:'绩效管理', links};
+    const external = (role,slug) => session.options.workbenchModules(month,role,true).map(module =>
+      ({id:module.id,title:module.title,links:module.links.map(link => demoLink(link,slug,month))}));
+    const operations = external(demoRoles.business, 'business');
+    const commission = operations.find(module => module.id === 'commission');
+    commission.links.unshift(demoLink({name:'提成指标池',href:commissionCatalogueHref},'hrbp',month),
+      demoLink({name:'随岗位方案下发提成',href:'#' + pathname('plans')},'hrbp',month));
+    const expenses = external(demoRoles.hrbp, 'hrbp').filter(module => module.id === 'expense');
+    const modules = [main,commission,...expenses,...operations.filter(module => module.id === 'incentives')];
+    return window.WorkbenchHome.render({month,modules,scope:'打开入口即切换至所示演示角色',
+      switcher:{...homeModes,all:true},icon:session.options.icon});
+  }
   function home(ctx) {
-    const recipients = p => window.PerfPlans.visibleRecipients(ctx, p);
-    const planRows = (ctx.db.plans || []).filter(
-      (p) =>
-        p.month === ctx.month &&
-        p.status !== '历史版本' &&
-        (ctx.role === '后台HRBP' ||
-          (p.status === '已下发' && recipients(p).length > 0)),
-    );
-    const work = window.PerfResultsAdmin.counts(ctx);
-    const released = planRows.filter((p) => p.status === '已下发');
+    if (session.overviewDemo) return demoDirectory(ctx);
     const personal = permitted('mine');
-    const notified = new Set(released.flatMap(p => recipients(p).map(person => person.id)));
-    const stats = [
-      ['应考人员', ctx.visiblePeople.length, personal ? 'mine' : 'tracking'],
-      ...(personal ? [['我的已下发方案', released.length, 'mine']] : [
-        ['本期岗位方案', planRows.length, 'plans'],
-        ['已下发方案', released.length, 'plans'],
-        ['已下发方案人数', notified.size, 'plans'],
-      ]),
-      ...(['后台业务老师', '区域总'].includes(ctx.role) ? [['待我确认', work.pendingTasks, 'tasks']] : []),
-      ['已发布结果人数', work.released, personal ? 'mine' : 'results'],
-    ].filter(([, , key]) => permitted(key));
-    const actions = scopes[ctx.role].filter((key) => key !== 'home');
-    const budget = session.options.legacyHome?.(ctx.month, ctx.role) || '';
-    return (
-      '<div class="pa-stats">' +
-      stats
-        .map(
-          ([label, value, key]) =>
-            '<a class="pa-stat" href="#' +
-            pathname(key) +
-            '"><strong>' +
-            value +
-            '</strong><span>' +
-            label +
-            '</span></a>',
-        )
-        .join('') +
-      '</div><section class="pa-card"><div class="pa-toolbar"><h2 class="pa-title">绩效办理</h2><span class="pa-subtle">' +
-      esc(personal && ctx.visiblePeople.length
-        ? ctx.visiblePeople[0].name + ' · ' + ctx.visiblePeople[0].id + ' · 仅本人'
-        : ctx.role === '区域总' ? scopeNames[ctx.role] + ' · 所辖小区受评人' : scopeNames[ctx.role]) +
-      '</span></div><div class="pa-scroll"><table class="pa-table"><thead><tr><th>业务事项</th><th>办理内容</th><th>操作</th></tr></thead><tbody>' +
-      actions
-        .map((key) => {
-          let text = mainActions[key];
-          if (key === 'tasks')
-            text =
-              ctx.role === '后台业务老师'
-                ? '确认 1+N 组织综合评价与扣罚'
-                : ctx.role === '区域总'
-                  ? '办理所辖小区受评人的综合评价与扣罚'
-                  : '查看评价与扣罚办理进度';
-          if (key === 'plans' && ctx.role === '后台HRBP') text = '配置岗位目标和权重，按人员名单下发';
-          if (ctx.role === '区域总') {
-            text = { plans: '查看所辖小区受评人的岗位方案', tracking: '跟踪所辖小区受评人的指标完成情况', results: '查看所辖小区受评人的绩效结果' }[key] || text;
-          }
-          if (ctx.role === '小区') {
-            text = { plans: '查看本人的岗位方案', tracking: '查看本人的指标完成情况', results: '查看本人已发布的绩效结果' }[key] || text;
-          }
-          return (
-            '<tr><td>' +
-            menus[key] +
-            '</td><td>' +
-            text +
-            '</td><td><a class="pa-link" href="#' +
-            pathname(key) +
-            '">进入</a></td></tr>'
-          );
-        })
-        .join('') +
-      '</tbody></table></div></section>' +
-      budget
-    );
+    const perfLink = (key, label = menus[key]) => ({ name: label, href: '#' + pathname(key) });
+    const performanceLinks = scopes[ctx.role].filter(key => key !== 'home').map(key =>
+      perfLink(key, key === 'library' ? '绩效指标池' : menus[key]));
+    const eligiblePlans = (ctx.db.plans || []).filter(plan =>
+      plan.month === ctx.month && plan.status !== '历史版本' &&
+      (ctx.role === '后台HRBP' || (plan.status === '已下发' && window.PerfPlans.visibleRecipients(ctx, plan).length)));
+    const work = window.PerfResultsAdmin.counts(ctx);
+    const metrics = [{label: personal ? '本人已发布结果' : '已发布结果', value: work.released,
+      unit: personal ? '份' : '人', href: perfLink(personal ? 'mine' : 'results').href}];
+    if (ctx.role === '后台HRBP') {
+      metrics.unshift({label:'已下发方案', value:eligiblePlans.filter(plan => plan.status === '已下发').length,
+        unit:'份', href:perfLink('plans').href});
+    } else if (['后台业务老师', '区域总'].includes(ctx.role)) {
+      metrics.unshift({label:'待办评价与扣罚', value:work.pendingTasks, unit:'项', href:perfLink('tasks').href});
+    } else if (permitted('plans') || personal) {
+      metrics.unshift({label:personal ? '本人岗位方案' : '已下发方案', value:eligiblePlans.length,
+        unit:'份', href:perfLink(personal ? 'mine' : 'plans').href});
+    }
+    const modules = [{id:'performance', title:'绩效管理', links:performanceLinks, metrics},
+      ...session.options.workbenchModules(ctx.month, ctx.role)];
+    if (permitted('library')) {
+      const issued = eligiblePlans.filter(plan => plan.status === '已下发');
+      const catalogue = window.PerfCommissionPool.list();
+      const monthMetrics = catalogue.filter(metric => metric.effectiveFrom <= ctx.month && ctx.month <= metric.effectiveTo);
+      const commission = modules.find(module => module.id === 'commission') ||
+        {id:'commission', title:'人员提成', links:[], metrics:[]};
+      const catalogueHref = commissionCatalogueHref;
+      commission.links.unshift({name:'提成指标池', href:catalogueHref}, perfLink('plans','随岗位方案下发提成'));
+      if (!commission.metrics.length) commission.metrics.push(
+        {label:'当月有效提成指标', value:monthMetrics.length, unit:'项', href:catalogueHref},
+        {label:'已下发含提成方案', value:issued.filter(plan => plan.commissions?.length).length,
+          unit:'份', href:perfLink('plans').href});
+      if (!modules.includes(commission)) modules.splice(1, 0, commission);
+    }
+    const scope = personal && ctx.visiblePeople.length
+      ? ctx.visiblePeople[0].name + ' · 仅本人'
+      : ctx.role === '区域总' ? '华东大区 · 绩效仅限所辖小区' : scopeNames[ctx.role];
+    return window.WorkbenchHome.render({month:ctx.month, scope, modules, switcher:{...homeModes,all:false}, icon:session.options.icon});
   }
   pages.home = home;
   function navLink(key, label, active, icon) {
@@ -532,7 +520,7 @@
       '</select></label></div></header><aside class="pa-side"><nav class="pa-nav" aria-label="业务导航">' +
       navLink('home', '工作台', active === 'home', 'home') +
       (external.includes('budget') ? navLink('budget/library', '人员编制预算', false, 'budget') : '') +
-      '<details class="pa-group" open><summary>' +
+      '<details class="pa-group"' + (active === 'home' && window.matchMedia('(max-width: 760px)').matches ? '' : ' open') + '><summary>' +
       session.options.icon('performance') +
       '<span>绩效管理</span></summary>' +
       links +
@@ -575,6 +563,11 @@
       month,
       role,
       libraryTab: session.libraryTab,
+      syncLibraryCategory(value) {
+        if (!session.libraryCategory || session.libraryCategory === value) return;
+        session.libraryCategory = '';
+        history.replaceState(null, '', '#' + workspacePath('library'));
+      },
       root,
       people: role === '区域总' ? visiblePeople : people,
       visiblePeople,
@@ -629,13 +622,13 @@
     root.querySelector('[data-pa-month]')?.addEventListener('change', (e) => changeMonth(e.target.value));
     root.querySelector('[data-pa-role]').addEventListener('change', (e) => {
       session.role = e.target.value;
+      session.overviewDemo = false;
       session.planNoticeId = '';
       session.options.onRole(session.role);
       setSession('performance.admin.role', session.role);
       session.tabs = ['home'];
       go(permitted(page) ? page : session.role === '1线员工' ? 'mine' : 'home');
     });
-    if (page === 'home') session.options.bindLegacyHome?.(month, role, refresh);
     document.title = menus[page] + ' · 综合绩效运营平台';
     if (!waiting && page === 'library' && session.compareMetricId) {
       const metric = window.PerfFixedPool.get(session.compareMetricId);
@@ -694,7 +687,7 @@
       setSession('performance.admin.month', linkedMonth);
     }
     if (
-      ['budget', 'commission', 'incentives'].includes(options.arrivingFrom) &&
+      (['budget', 'commission', 'incentives'].includes(options.arrivingFrom) || options.personaChanged) &&
       previousRoles[options.persona]
     ) {
       session.role = previousRoles[options.persona];
@@ -708,6 +701,7 @@
           ? aliases[sub] || sub || (session.role === '后台HRBP' ? 'plans' : scopes[session.role][1])
           : 'home';
     if (!permitted(page)) page = session.role === '1线员工' ? 'mine' : 'home';
+    session.overviewDemo = group === 'home' && params.get('preview') === 'all';
     session.view = page;
     session.planNoticeId = page === 'mine' ? params.get('plan') || '' : '';
     if (session.planNoticeId) {
@@ -718,6 +712,9 @@
       }
     }
     if (page === 'library') {
+      const category = params.get('category') === '提成' ? '提成' : '';
+      if (category || session.libraryCategory) window.PerfPlans.setLibraryCategory(category);
+      session.libraryCategory = category;
       const tab = params.get('tab') || (sub === 'rules' ? 'rules' : 'metrics');
       session.libraryTab =
         !fixedPool && !session.showMetricExample && !session.showSalesCatalog && ['rules', 'fields'].includes(tab)

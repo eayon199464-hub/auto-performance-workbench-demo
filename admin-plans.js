@@ -53,6 +53,10 @@
       `<p class="pa-error" role="alert"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button class="pa-primary" type="submit">${t}</button></footer>`,
     grp = (p) => [p.biz, p.org, p.scope, p.job].join(' / ');
   const ui = { library: { page: 1, filters: {} }, plans: { page: 1, filters: {} }, districtPlans: { page: 1, filters: {} } };
+  api.setLibraryCategory = category => {
+    ui.library.filters = category ? {category} : {};
+    ui.library.page = 1;
+  };
   function compatible(m, p) {
     return (
       !isCommission(m) &&
@@ -578,6 +582,7 @@
     c.on('[data-filter-form]', 'submit', (ev, form) => {
       ev.preventDefault();
       s.filters = Object.fromEntries(new FormData(form));
+      if (key === 'library') c.syncLibraryCategory(s.filters.category);
       s.page = 1;
       c.refresh();
     });
@@ -589,6 +594,7 @@
       });
     }
     c.on('[data-reset]', 'click', () => {
+      if (key === 'library') c.syncLibraryCategory('');
       s.filters = {};
       s.page = 1;
       c.refresh();
