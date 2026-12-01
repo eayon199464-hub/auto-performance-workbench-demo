@@ -1,6 +1,7 @@
 /* Server-backed configuration on the local review service, persistent browser data in the standalone page. */
 (() => {
   'use strict';
+  if (window.PerfMetricMode?.fixed) return;
   const model = window.PerfRuleModel,
     storageKey = 'performance.rule-config.v1';
   const endpoint = document.querySelector('meta[name="performance-rule-service"]')?.content;

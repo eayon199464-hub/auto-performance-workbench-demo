@@ -1,6 +1,7 @@
 /* New metric definitions only. Actual business data is never accepted in this workbook. */
 (() => {
   'use strict';
+  if (window.PerfMetricMode?.fixed) return;
   const sheetName = '指标配置',
     all = '通用';
   const originalColumns = [

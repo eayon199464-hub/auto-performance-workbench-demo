@@ -1,6 +1,7 @@
 /* Rule facts are shared at the source field's grain. Published results retain their own evidence. */
 (() => {
   'use strict';
+  if (window.PerfMetricMode?.fixed) return;
   const api = () => window.PerfRuleStore,
     h = (v) =>
       String(v ?? '').replace(

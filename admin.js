@@ -55,7 +55,8 @@
     publish: '结果发布',
     archive: '月结归档',
   };
-  const storageKey = 'performance.admin.v1';
+  const fixedPool = window.PerfMetricMode?.fixed === true;
+  const storageKey = fixedPool ? 'performance.admin.fixed.v1' : 'performance.admin.v1';
   const session = {
     role: '',
     month: '2026-11',
@@ -85,14 +86,14 @@
         : pathname(page);
   function readSession(key) {
     try {
-      return sessionStorage.getItem(key) || '';
+      return sessionStorage.getItem(fixedPool ? key + '.fixed' : key) || '';
     } catch {
       return '';
     }
   }
   function setSession(key, value) {
     try {
-      sessionStorage.setItem(key, value);
+      sessionStorage.setItem(fixedPool ? key + '.fixed' : key, value);
     } catch {}
   }
   function load() {
@@ -351,7 +352,7 @@
     '1线员工': '仅本人',
   };
   const mainActions = {
-    library: '维护指标、计分规则和业务字段',
+    library: fixedPool ? '查看指标公式、取值来源与当期结果' : '维护指标、计分规则和业务字段',
     plans: '查看岗位方案与下发记录',
     tracking: '查看业务值和达成情况',
     tasks: '办理综合评价与扣罚',
@@ -519,8 +520,14 @@
       month = session.month,
       role = session.role,
       root = session.root;
-    const people = roster(month),
-      visiblePeople = people.filter(visible);
+    const people = roster(month);
+    if (fixedPool) {
+      people.push({
+        id: 'E101', name: '示例交付专家', job: '交付服务专家', biz: '交付',
+        scope: '一线（1+N）', org: '华东大区', district: '华东一区', store: '华东大区 · 示范一店',
+      });
+    }
+    const visiblePeople = people.filter(visible);
     const firstVisit = !db.planMonths?.[month];
     window.PerfPlans.init(db, people, month);
     if (firstVisit) save();
@@ -610,6 +617,7 @@
     const owns = (plan) => plan.id === planId && plan.people?.some((p) => p.id === employeeId);
     const saved = session.db.plans?.find((plan) => owns(plan) && ['已下发', '历史版本'].includes(plan.status));
     if (saved) return saved.month;
+    if (fixedPool) return '';
     // Older notifications can point to a month that has not yet been opened in the current workspace.
     try {
       const legacy = JSON.parse(localStorage.getItem('autoops.performance.flow.11') || '{}');
@@ -632,8 +640,8 @@
       const priorMonth = readSession('performance.admin.month');
       if (/^\d{4}-(0[1-9]|1[0-2])$/.test(priorMonth)) session.month = priorMonth;
     }
-    session.showSalesCatalog = sub === 'library' && params.get('source') === 'sales';
-    session.showMetricExample = sub === 'library' && params.get('example') === 'sales';
+    session.showSalesCatalog = !fixedPool && sub === 'library' && params.get('source') === 'sales';
+    session.showMetricExample = !fixedPool && sub === 'library' && params.get('example') === 'sales';
     const linkedMonth = params.get('month');
     if (/^\d{4}-(0[1-9]|1[0-2])$/.test(linkedMonth || '')) {
       session.month = linkedMonth;
@@ -666,7 +674,7 @@
     if (page === 'library') {
       const tab = params.get('tab') || (sub === 'rules' ? 'rules' : 'metrics');
       session.libraryTab =
-        !session.showMetricExample && !session.showSalesCatalog && ['rules', 'fields'].includes(tab)
+        !fixedPool && !session.showMetricExample && !session.showSalesCatalog && ['rules', 'fields'].includes(tab)
           ? tab
           : 'metrics';
     }

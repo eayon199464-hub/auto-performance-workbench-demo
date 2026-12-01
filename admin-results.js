@@ -65,9 +65,12 @@
                     by: owner(p),
                   };
               }
-              if (compute({ p, pl, r }, true).value != null) {
+              const fixed = pl.metrics.some(m => m.fixedMetric);
+              const initial = compute({ p, pl, r }, !fixed);
+              if (initial.value != null) {
                 r.state = '已发布';
                 r.published = '演示初始发布';
+                if (fixed) r.calculationSnapshot = copy(initial);
                 r.log.push({ at: '演示初始发布', role: '后台HRBP', text: '本期示例核对并发布' });
               }
             }
@@ -147,12 +150,23 @@
         msg = '',
         input = null,
         target = null,
-        targetKind = '';
+        targetKind = '',
+        fixedReading = null;
+      if (m.fixedMetric) {
+        fixedReading = window.PerfFixedPool.calculate(m, {
+          month: period, person: x.p, manual: t, values: historical ? {} : x.r.fixedInputs,
+        });
+        input = fixedReading.actual;
+        target = fixedReading.target;
+      }
       try {
         if (m.category === base || m.category === behavior) {
           if (!finite(m.weight) || +m.weight <= 0) throw Error('权重异常');
           weight += +m.weight;
-          if (usesRule(m)) {
+          if (m.fixedMetric) {
+            if (fixedReading.status !== '已计算') throw Error(fixedReading.reason || fixedReading.status);
+            score = fixedReading.coefficient;
+          } else if (usesRule(m)) {
             const rec = m.ruleRecord || (!historical && store?.metricVersion(m.id, period, x.p));
             if (!rec?.rule || historical)
               throw Error(historical ? '历史自定义结果缺少计算快照' : '无已发布的适用指标规则');
@@ -232,7 +246,7 @@
         msg = err.message;
         reason ||= msg;
       }
-      return { m, input, target, targetKind, score, part, msg, t };
+      return { m, input, target, targetKind, score, part, msg, t, ...(fixedReading ? { fixedReading } : {}) };
     });
     if (Math.abs(weight - 100) > 0.000001) reason ||= '总权重非 100%';
     const beforeProtection = { coefficient: reason ? null : total, amount };
@@ -240,8 +254,14 @@
       const { m } = item;
       try {
         if (historical) throw Error('历史保护结果缺少计算快照');
-        const rule = window.PerfRuleEngine.protectionRule(m.protection, fields);
-        const out = evaluate({ name: m.name, version: m.version || 1, rule }, beforeProtection, m.name);
+        let out;
+        if (item.fixedReading) {
+          out = item.fixedReading.evaluation;
+          if (!out) throw Error(item.fixedReading.reason || '保护取值待核实');
+        } else {
+          const rule = window.PerfRuleEngine.protectionRule(m.protection, fields);
+          out = evaluate({ name: m.name, version: m.version || 1, rule }, beforeProtection, m.name);
+        }
         if (out.status === 'skipped') {
           item.input = '未命中';
           item.msg = '本考核月不在保护期';
@@ -709,12 +729,12 @@
         '确认依据',
         ...(withFix ? ['操作'] : []),
       ],
-      calc(x).ds.map(({ m, input, target, targetKind, score, part, msg }, i) => [
+      calc(x).ds.map(({ m, input, target, targetKind, score, part, msg, fixedReading }, i) => [
         e(m.name),
         e(m.category),
         [base, behavior].includes(m.category) ? fmt(m.weight) + '%' : '—',
         e(
-          m.category === base
+          m.fixedMetric ? m.formula + '。' + m.scoring : m.category === base
             ? targetKind
               ? '达成率 · ' + (targetKind === 'fixed' ? '固定目标' : '大数据目标')
               : usesRule(m)
@@ -729,20 +749,26 @@
                 : m.condition,
         ),
         e(
-          m.category === base && usesRule(m) && !targetKind
+          fixedReading ? fixedReading.actualText : m.category === base && usesRule(m) && !targetKind
             ? m.ruleRecord?.rule.fields.length
               ? '见取值明细'
               : '—'
             : (input ?? (m.category === base ? '待回传' : '—')),
         ),
-        e(targetKind ? (target ?? '待回传') : !usesRule(m) && m.algorithm === '达成率' ? fmt(m.target) : '—'),
+        e(fixedReading ? fixedReading.targetText : targetKind ? (target ?? '待回传') : !usesRule(m) && m.algorithm === '达成率' ? fmt(m.target) : '—'),
         fmt(score),
         fmt(part),
         e(msg),
-        e(m.protection ? '按起算日期自动判断' : x.r.manual[m.id] ? [x.r.manual[m.id].why, x.r.manual[m.id].by].filter(Boolean).join(' · ') : '—'),
+        fixedReading
+          ? '<details><summary>查看取值依据</summary>' +
+            table(['输入字段', '来源', '取值'], fixedReading.inputs.map(f => [
+              e(f.label), e(f.source), e(f.value == null ? '待回传' : f.value + (f.unit === '日期' ? '' : ' ' + f.unit)),
+            ])) + note([fixedReading.substitution, fixedReading.reason, x.r.manual[m.id]?.why, x.r.manual[m.id]?.by].filter(Boolean).join(' · ')) + '</details>'
+          : e(m.protection ? '按起算日期自动判断' : x.r.manual[m.id] ? [x.r.manual[m.id].why, x.r.manual[m.id].by].filter(Boolean).join(' · ') : '—'),
         ...(withFix
           ? [
               m.category === base &&
+              !m.fixedMetric &&
               !m.actualKey &&
               !usesRule(m) &&
               canFix(c) &&

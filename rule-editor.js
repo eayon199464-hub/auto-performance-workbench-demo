@@ -1,6 +1,7 @@
 /* Field-driven performance rules. Forms create a typed expression tree; business users never edit code. */
 (() => {
   'use strict';
+  if (window.PerfMetricMode?.fixed) return;
   const api = (window.PerfRuleEditor = {});
   const h = (v) =>
     String(v ?? '').replace(

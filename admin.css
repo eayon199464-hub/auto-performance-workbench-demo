@@ -865,3 +865,31 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+.pa-fixed-catalog .pa-table :is(td:nth-child(5), td:nth-child(6)),
+.pa-modal .pa-fixed-detail .pa-table td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pa-fixed-catalog .pa-table td:nth-child(6) {
+  min-width: 14em;
+}
+.pa-modal .pa-fixed-detail .pa-stats {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  margin: 12px 0;
+}
+.pa-fixed-detail .pa-form-grid {
+  margin-bottom: 10px;
+}
+.pa-fixed-detail [data-fixed-values] {
+  margin-top: 8px;
+}
+.pa-modal .pa-fixed-detail > .pa-scroll:first-child .pa-table :is(th, td) {
+  padding: 6px 12px;
+}
+.pa-modal .pa-fixed-detail > .pa-scroll:first-child .pa-table td:first-child {
+  min-width: 7.5em;
+}
+.pa-fixed-detail h3 {
+  margin: 14px 0 8px;
+}

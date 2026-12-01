@@ -2,6 +2,8 @@
 (() => {
   'use strict';
   const api = (window.PerfPlans = {});
+  const fixedMode = () => window.PerfMetricMode?.fixed === true;
+  const fixedMetrics = () => window.PerfFixedPool.list();
   // db.metrics[]: id,name,category,biz,scope,jobs[],definition,source,algorithm,target,bands,manualScore:{min,max,base,criteria}.
   // Published plan versions carry the notification recipients in people and its time in releasedAt.
   api.forPerson = (db, month, personId) =>
@@ -91,6 +93,7 @@
   // Only resolve a version for library selection and draft publication. A
   // distributed plan always uses its own immutable copy of ruleRecord.
   function resolveMetric(m, month, person) {
+    if (fixedMode() || m.fixedMetric) return m;
     const record = window.PerfRuleStore?.metricVersion?.(m.id, month, person);
     if (record)
       return {
@@ -149,6 +152,7 @@
     return versions.filter((v) => v.metricId === m.id).sort((a, b) => b.version - a.version)[0];
   }
   function openCustom(c, m, template) {
+    if (fixedMode()) return;
     if (!allowed(c, 'config') || !window.PerfRuleEditor || !window.PerfRuleStore) return;
     const previous = versionOfMetric(m);
     if (!previous && !template && m.actualKey && m.algorithm === A[0])
@@ -222,6 +226,7 @@
     return selected;
   }
   function newCustom(c, entry) {
+    if (fixedMode()) return;
     if (!allowed(c, 'config')) return;
     const catalogKey = entry ? 'sales-' + entry.id : '';
     const existing =
@@ -291,6 +296,13 @@
   api.newCustom = newCustom;
   api.resolveMetric = resolveMetric;
   function checkMetric(m) {
+    if (fixedMode()) {
+      const master = window.PerfFixedPool.get(m.id);
+      if (!m.fixedMetric || !master) return '请选择一期固定指标目录中的指标。';
+      if (master.status !== '可选用') return '该指标口径待核对，暂不能下发。';
+      if (master.version !== m.version) return '指标口径已更新，请编辑草稿并重新保存。';
+      return '';
+    }
     if (!m.name?.trim() || !m.definition?.trim()) return '请填写指标名称和指标定义。';
     if (m.category === C[1] && m.protection) {
       if (!window.PerfRuleEngine?.validateProtection) return '保护规则计算未加载。';
@@ -330,9 +342,14 @@
     for (const m of p.metrics) {
       const err = checkMetric(m);
       if (err) return m.name + '：' + err;
+      if (fixedMode() && !compatible(window.PerfFixedPool.get(m.id), p))
+        return m.name + '不适用于当前业务线、层级或岗位。';
     }
     if (!p.people?.length) return '本方案没有可接收人员。';
     return '';
+  }
+  function fixedSnapshots(metrics) {
+    return metrics.map(m => ({...window.PerfFixedPool.snapshot(m.id), weight: m.weight}));
   }
   api.checkMetric = checkMetric;
   api.normalize = normalize;
@@ -343,6 +360,14 @@
     db.plans ||= [];
     db.planMonths ||= {};
     db.metricHistory ||= [];
+    if (fixedMode()) {
+      db.metrics = fixedMetrics().map(m => window.PerfFixedPool.snapshot(m));
+      if (!db.planMonths[month]) {
+        if (month === '2026-11') seedFixedPlans(db, people, month);
+        db.planMonths[month] = true;
+      }
+      return;
+    }
     let old = {};
     if (!db.catalogInitialized || !db.planMonths[month]) {
       try {
@@ -510,6 +535,27 @@
       }
     }
   };
+  function seedFixedPlans(db, people, month) {
+    const groups = new Map();
+    for (const person of people) {
+      const key = grp(person);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(person);
+    }
+    for (const recipients of groups.values()) {
+      const person = recipients[0];
+      const metric = db.metrics.find(m => m.category === C[0] && m.status === '可选用' && compatible(m, person));
+      if (!metric) continue;
+      const issued = recipients.some(p => ['E004', 'E011'].includes(p.id));
+      db.plans.push({
+        id: 'fixed-plan-' + month + '-' + person.id, title: person.job + '月度绩效方案', month,
+        biz: person.biz, org: person.org, scope: person.scope, job: person.job,
+        status: issued ? '已下发' : '草稿', people: recipients.map(({id, name}) => ({id, name})),
+        metrics: [{...window.PerfFixedPool.snapshot(metric), weight:100}], version: 1,
+        createdBy: '后台HRBP', releasedAt: issued ? '演示初始下发' : '', demo: true,
+      });
+    }
+  }
   function filterBox(c, key, fields) {
     const s = ui[key];
     c.on('[data-filter-form]', 'submit', (ev, form) => {
@@ -521,8 +567,8 @@
     if (key === 'library') {
       c.on('[data-filter-form] [name=biz]', 'change', (_, el) => {
         const jobs = el.form.elements.job;
-        const choices = window.PerfMetricBindings.jobs(c, el.value);
-        jobs.innerHTML = opt(choices, jobs.value, '全部');
+        const choices = fixedMode() ? fixedJobChoices(c, el.value) : window.PerfMetricBindings.jobs(c, el.value);
+        jobs.innerHTML = opt(choices, choices.includes(jobs.value) ? jobs.value : '', '全部');
       });
     }
     c.on('[data-reset]', 'click', () => {
@@ -549,6 +595,7 @@
     );
   }
   function editMetric(c, orig, preset) {
+    if (fixedMode()) return;
     if (!allowed(c, 'config')) return;
     const saved = orig?.standardBinding && versionOfMetric(orig);
     const x = {
@@ -825,11 +872,36 @@
     );
   }
   api.openSalesExample = (c) =>
-    window.PerfMetricBindings.example(c, () =>
+    !fixedMode() && window.PerfMetricBindings.example(c, () =>
       editMetric(c, null, window.PerfMetricBindings.exampleMetric()),
     );
   const pages = (window.PerfAdminPages ||= {});
+  function fixedJobChoices(c, biz) {
+    const people = c.visiblePeople.filter(p => !biz || biz === un || p.biz === biz);
+    return unique([...people.map(p => p.job), ...fixedMetrics().filter(m => !biz || m.biz === biz || m.biz === un).flatMap(m => m.jobs || [])]);
+  }
+  function fixedMetricList(c) {
+    const s = ui.library, metrics = fixedMetrics();
+    const filter = filterBox(c, 'library', [
+      ['name', '指标名称'], ['category', '指标分类', unique(metrics.map(m => m.category))],
+      ['biz', '业务线', unique(metrics.map(m => m.biz))], ['job', '适用岗位', fixedJobChoices(c, s.filters.biz)],
+    ]);
+    const rows = validRows(metrics, s);
+    const pager = pg(c, 'library', rows.length);
+    c.on('[data-fixed-detail]', 'click', (_, el) => {
+      const metric = metrics.find(m => m.id === el.dataset.fixedDetail);
+      if (metric) window.PerfFixedPoolUI.show(c, metric);
+    });
+    return filter + card('固定指标目录', '<div class="pa-fixed-catalog">' + table(
+      ['指标名称', '指标分类', '业务线', '适用层级', '适用岗位', '指标口径', '操作'],
+      rows.slice((s.page - 1) * 12, s.page * 12).map(m => row([
+        e(m.name), e(m.category), e(m.biz), e(m.scope), e(m.jobs?.join('、') || '全部岗位'),
+        e(m.status === '可选用' ? m.formula : '待核对'), button('fixed-detail', '查看口径与示例', 'pa-link', m.id),
+      ])).join(''),
+    ) + '</div>' + pager);
+  }
   pages.library = (c) => {
+    if (fixedMode()) return fixedMetricList(c);
     const tabs = [
       ['metrics', '指标列表'],
       ['rules', '计分规则'],
@@ -1004,7 +1076,7 @@
           e(m.category),
           weighted(m) ? e(m.weight) + '%' : '—',
           e(
-            m.protection ? protectionSummary(m) : m.ruleRecord
+            m.fixedMetric ? [m.formula, m.scoring].filter(Boolean).join('；') : m.protection ? protectionSummary(m) : m.ruleRecord
               ? metricRuleLabel(m)
               : m.category === C[3]
                 ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分 · ${m.manualScore?.criteria || '待配置'}`
@@ -1066,7 +1138,7 @@
         const master = c.db.metrics.find((x) => x.id === m.id);
         if (!master) return m;
         const next = resolveMetric(master, c.month, group());
-        if (next.protection || m.protection || next.customRule || m.customRule || m.ruleRecord)
+        if (next.fixedMetric || next.protection || m.protection || next.customRule || m.customRule || m.ruleRecord)
           return { ...clone(next), weight: m.weight };
         return m;
       });
@@ -1114,7 +1186,7 @@
                     row([
                       e(m.name),
                       e(m.category),
-                      m.protection ? e(protectionSummary(m)) : m.ruleRecord
+                      m.fixedMetric ? e(m.formula) : m.protection ? e(protectionSummary(m)) : m.ruleRecord
                         ? e(metricRuleLabel(m))
                         : m.category === C[0] && m.algorithm === A[0]
                           ? `<input data-plan-target="${i}" type="number" step="any" style="width:83px" aria-label="${e(m.name)}本期目标" value="${e(m.target)}">`
@@ -1221,6 +1293,14 @@
             err('请勾选接收人员。');
             return;
           }
+          if (fixedMode()) {
+            const invalid = items.find(m => checkMetric(m) || !compatible(window.PerfFixedPool.get(m.id), g));
+            if (invalid) {
+              err(invalid.name + '不在当前岗位可选的固定指标目录内，请移除或重新选择。');
+              return;
+            }
+            record.metrics = fixedSnapshots(items);
+          }
           const overlap = c.db.plans.find(
             (p) =>
               p.id !== record.id &&
@@ -1293,6 +1373,7 @@
             return;
           }
           for (const p of plans) {
+            if (fixedMode()) p.metrics = fixedSnapshots(p.metrics);
             if (p.priorId) {
               const prior = c.db.plans.find((x) => x.id === p.priorId);
               if (prior) prior.status = '历史版本';
