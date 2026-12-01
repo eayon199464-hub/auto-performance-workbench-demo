@@ -79,7 +79,7 @@
             }
           }
         }
-        const x = { p, pl, r, db: c.db, period: c.month };
+        const x = { key, p, pl, r, db: c.db, period: c.month };
         if (locked(x) && !r.calculationSnapshot) r.calculationSnapshot = copy(compute(x, true));
         return x;
       });
@@ -379,17 +379,33 @@
     canTask = (c, x, m) =>
       (c.role === owner(x.p) && [behavior, penalty].includes(m.category)) ||
       (m.category === floor && !m.protection && c.role === '后台HRBP');
-  function form(c, title, body, submit, fn) {
+  function form(c, title, body, submit, fn, setup) {
     c.modal(
       title,
       `<form><div class="pa-form-grid">${body}</div><p role="alert" class="pa-error"></p><footer class="pa-actions"><button type="button" data-cancel>取消</button><button class="pa-primary" type="submit">${e(submit)}</button></footer></form>`,
       (d) => {
         d.querySelector('[data-cancel]').onclick = c.close;
-        d.querySelector('form').onsubmit = (ev) => {
+        const form = d.querySelector('form');
+        setup?.(d);
+        let submitting = false;
+        form.onsubmit = async (ev) => {
           ev.preventDefault();
-          const data = Object.fromEntries(new FormData(ev.currentTarget)),
-            error = fn(data);
-          if (error) d.querySelector('[role=alert]').textContent = error;
+          if (submitting) return;
+          const button = form.querySelector('[type=submit]');
+          const message = form.querySelector(':scope > [role=alert]');
+          const data = Object.fromEntries(new FormData(form));
+          message.textContent = '';
+          submitting = button.disabled = true;
+          form.inert = true;
+          try {
+            const error = await fn(data, d);
+            if (error) message.textContent = error;
+          } catch (error) {
+            message.textContent = error.message || '保存失败，请重试。';
+          } finally {
+            submitting = button.disabled = false;
+            form.inert = false;
+          }
         };
       },
     );
@@ -658,14 +674,24 @@
       },
     );
   }
+  const appealAttachments = a => a.attachments ?? a.attachment;
+  const ownAppeal = (c, x) =>
+    ['小区', '1线员工'].includes(c.role) && x.p.id === window.PFIdentity?.employeeId();
+  const canReadAppealEvidence = (c, x) =>
+    !!x && c.visiblePeople.some(p => p.id === x.p.id) && (ownAppeal(c, x) || c.role === owner(x.p));
+  const evidenceSlot = '<div class="pa-appeal-evidence" data-pr-evidence></div>';
+  function showEvidence(container, a) {
+    window.PerfAppealEvidence.view(container, appealAttachments(a));
+  }
   function appeal(c, x) {
-    const mine = () =>
+    const mine = r =>
       c.role === '1线员工' &&
       x.p.id === window.PFIdentity?.employeeId() &&
-      x.r.state === '已发布' &&
+      r.state === '已发布' &&
       active(c, 'appeal') &&
-      !x.r.appeals.some((a) => a.state === '待处理');
-    if (!mine()) return;
+      !r.appeals.some((a) => a.state === '待处理');
+    if (!mine(x.r)) return;
+    let evidence;
     form(
       c,
       '提交本人绩效申诉',
@@ -676,14 +702,32 @@
           x.pl.metrics.map((m) => m.name),
         ),
       ) +
-        field('异议及依据', memo('why')) +
+        field('异议及依据', memo('why')) + evidenceSlot +
         note('业务值异议由经办人登记 VHOME 更正；确认回传前原业务值保持不变。'),
       '提交申诉',
-      (f) => {
-        if (!mine() || !f.why.trim()) return '请核对状态及申诉依据';
-        x.r.appeals.unshift({ item: f.item, why: f.why.trim(), at: now(), state: '待处理' });
-        save(c, x, '员工提交申诉：' + f.item);
+      async (f, dialog) => {
+        if (!mine(x.r) || !f.why.trim()) return '请核对状态及申诉依据';
+        if (!x.pl.metrics.some(m => m.name === f.item)) return '请选择本月方案中的绩效项目。';
+        const attachments = await evidence.save();
+        try {
+          if (!dialog.isConnected) throw Error('已关闭申诉表单。');
+          await c.commitAppeal(x.key, latest => {
+            if (!dialog.isConnected || !mine(latest)) throw Error('当前状态已变化或已有待处理的申诉，请核对后重试。');
+            const at = now();
+            latest.appeals.unshift({ item: f.item, why: f.why.trim(), attachments, at, state: '待处理' });
+            latest.log.unshift({ at, role: c.role, text: '员工提交申诉：' + f.item });
+          });
+        } catch (error) {
+          await evidence.rollback();
+          throw error;
+        }
+        evidence.accept();
+        if (dialog.isConnected) {
+          c.close();
+          c.refresh();
+        }
       },
+      dialog => { evidence = window.PerfAppealEvidence.edit(dialog.querySelector('[data-pr-evidence]')); },
     );
   }
   function answer(c, x, i) {
@@ -692,7 +736,7 @@
     form(
       c,
       '处理绩效申诉',
-      note(a.item + '：' + a.why) +
+      note(a.item + '：' + a.why) + evidenceSlot +
         field('处理方式', select('kind', ['说明并反馈', '退回重新核对'])) +
         field('处理意见', memo('why')),
       '保存并反馈',
@@ -710,6 +754,7 @@
         }
         save(c, x, '申诉处理：' + f.kind + '；' + a.reply);
       },
+      dialog => showEvidence(dialog.querySelector('[data-pr-evidence]'), a),
     );
   }
   const timeline = (x) =>
@@ -843,6 +888,7 @@
       own = c.role === '1线员工' || c.role === '小区',
       show = !own || ['已发布', '已归档'].includes(s),
       manage = mode === 'results' && c.role === '后台HRBP';
+    const evidenceVisible = canReadAppealEvidence(c, x);
     let content = note(`${c.month} · ${x.p.org} · ${x.p.job} · ${x.pl.title}`);
     if (show) {
       content +=
@@ -881,10 +927,11 @@
       content +=
         '<h3>申诉与反馈</h3>' +
         table(
-          ['绩效项目', '申诉依据', '状态', '处理意见', '操作'],
+          ['绩效项目', '申诉依据', ...(evidenceVisible ? ['证明凭证'] : []), '状态', '处理意见', '操作'],
           x.r.appeals.map((z, i) => [
             e(z.item),
             e(z.why),
+            ...(evidenceVisible ? [`<div data-pr-appeal-files="${i}"></div>`] : []),
             e(z.state),
             e(z.reply || '—'),
             !own && c.role === owner(x.p) && z.state === '待处理'
@@ -917,6 +964,8 @@
           .querySelectorAll('[data-pr-' + act + ']')
           .forEach((el) => (el.onclick = () => fn(el.getAttribute('data-pr-' + act))));
       window.PerfRuleFactsUI?.bind(c, d, x, mode, a.rules || [], () => detail(c, id, mode));
+      d.querySelectorAll('[data-pr-appeal-files]').forEach(el =>
+        showEvidence(el, x.r.appeals[Number(el.dataset.prAppealFiles)]));
       bind('req', (i) => request(c, id, +i));
       bind('receipt', (i) => receipt(c, id, +i));
       bind('step', (k) => stageAction(c, x, k));
@@ -1179,13 +1228,23 @@
         table(
           ['考核项目', '类别', '权重'],
           pl.metrics.map(m => [e(m.name), e(m.category), [base, behavior].includes(m.category) ? fmt(m.weight) + '%' : '—']),
-        ),
+        ) + window.PerfPlans.commissionBody(pl),
     ) + notifications;
     if (c.role === '小区') return plan + card(
       '我的绩效结果',
       show ? '<a href="#performance/results">查看本人绩效结果</a>' : note('本期绩效结果尚未发布。'),
     );
     c.on('[data-pr-appeal]', 'click', () => appeal(c, x));
+    c.on('[data-pr-appeal-history]', 'click', (_, el) => {
+      const current = byId(c, personId);
+      if (!canReadAppealEvidence(c, current)) return;
+      const a = current.r.appeals[Number(el.dataset.prAppealHistory)];
+      if (!a) return;
+      c.modal('申诉记录 · ' + a.item, note(a.at + ' · ' + a.state) +
+        '<h3>异议及依据</h3>' + note(a.why) + evidenceSlot +
+        '<h3>处理反馈</h3>' + note(a.reply || '待处理'),
+        dialog => showEvidence(dialog.querySelector('[data-pr-evidence]'), a));
+    });
     bindDetails(c, 'mine');
     return plan +
       card(
@@ -1200,8 +1259,9 @@
         ? card(
             '我的申诉记录',
             table(
-              ['申诉项目', '状态', '处理反馈'],
-              r.appeals.map((z) => [e(z.item), tag(z.state), e(z.reply || '待处理')]),
+              ['申诉项目', '状态', '处理反馈', '操作'],
+              r.appeals.map((z, i) => [e(z.item), tag(z.state), e(z.reply || '待处理'),
+                btn('appeal-history', i, '查看申诉记录')]),
             ),
           )
         : '');

@@ -913,3 +913,15 @@
 .pa-modal .pa-fixed-detail > .pa-scroll:first-child .pa-table td:first-child {
   min-width: 7.5em;
 }
+
+.pa-overlay .pa-form-grid:has(> .pa-appeal-evidence) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.pa-form-grid > .pa-appeal-evidence,
+.pa-form-grid:has(> .pa-appeal-evidence) > .pa-note {
+  grid-column: 1 / -1;
+}
+.pa-appeal-evidence label { display: block; margin-bottom: 6px; }
+@media (max-width: 640px) {
+  .pa-overlay .pa-form-grid:has(> .pa-appeal-evidence) { grid-template-columns: minmax(0, 1fr); }
+}

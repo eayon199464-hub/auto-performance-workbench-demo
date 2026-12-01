@@ -130,6 +130,37 @@
       toast('此浏览器无法保存，当前修改仅在本次打开期间有效。');
     }
   }
+  function commitAppeal(recordKey, apply) {
+    const persist = () => {
+      const [month, planId, version, personId] = JSON.parse(recordKey);
+      let latest;
+      try {
+        latest = localStorage.getItem(storageKey) || '';
+      } catch {
+        throw new Error('无法读取申诉记录，请检查浏览器存储后重试。');
+      }
+      const next = latest === session.revision ? structuredClone(session.db) : JSON.parse(latest || '{}');
+      const plan = window.PerfPlans.forPerson(next, month, personId);
+      if (!plan || plan.id !== planId || (plan.version || 1) !== version || !isOpen('appeal', month, next)) {
+        throw new Error('方案或申诉时间已变化，请重新核对。');
+      }
+      // Initial demo results can be rendered before the first record is persisted.
+      const cases = (next.resultCases ||= {});
+      const record = cases[recordKey] || structuredClone(session.db.resultCases?.[recordKey]);
+      if (!record) throw new Error('未找到本期绩效结果，请重新核对。');
+      apply(record);
+      cases[recordKey] = record;
+      const json = JSON.stringify(next);
+      try {
+        localStorage.setItem(storageKey, json);
+      } catch {
+        throw new Error('申诉未保存，请检查浏览器存储空间后重试。');
+      }
+      session.db = next;
+      session.revision = json;
+    };
+    return navigator.locks ? navigator.locks.request(storageKey + '.appeals', persist) : persist();
+  }
   function toast(message) {
     if (!session.root) return;
     session.root.querySelector('.pa-toast')?.remove();
@@ -191,8 +222,8 @@
     const end = session.db.periods[month]?.[stage]?.end;
     return Boolean(end && Date.now() >= new Date(end + '+08:00').getTime() + 60000);
   }
-  function isOpen(stage, month = session.month) {
-    const range = session.db.periods[month]?.[stage];
+  function isOpen(stage, month = session.month, db = session.db) {
+    const range = db.periods?.[month]?.[stage];
     if (!range) return true;
     const now = new Date();
     return (
@@ -553,6 +584,7 @@
       modal,
       close,
       save,
+      commitAppeal,
       go,
       csv,
       refresh,
@@ -710,6 +742,7 @@
   window.PerfAdmin = { mount, isAdminRoute, close, isDistrictSubject };
   window.addEventListener('storage', (e) => {
     if (e.key !== storageKey || !isAdminRoute(location.hash.slice(1))) return;
+    if (session.dialog?.overlay.querySelector('[data-pr-evidence] input[type=file]')) return;
     refresh();
   });
 })();

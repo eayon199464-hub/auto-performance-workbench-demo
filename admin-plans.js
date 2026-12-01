@@ -4,6 +4,10 @@
   const api = (window.PerfPlans = {});
   const fixedMode = () => window.PerfMetricMode?.fixed === true;
   const fixedMetrics = () => window.PerfFixedPool.list();
+  const commissions = window.PerfCommissionPool?.list() || [];
+  const commissionIds = new Set(commissions.map(m => m.id));
+  const isCommission = m => m?.category === '提成' || commissionIds.has(m?.id);
+  const commissionJobs = biz => commissions.filter(m => !biz || m.biz === biz).flatMap(m => m.jobs);
   // db.metrics[]: id,name,category,biz,scope,jobs[],definition,source,algorithm,target,bands,manualScore:{min,max,base,criteria}.
   // Published plan versions carry the notification recipients in people and its time in releasedAt.
   api.forPerson = (db, month, personId, context) =>
@@ -51,6 +55,7 @@
   const ui = { library: { page: 1, filters: {} }, plans: { page: 1, filters: {} }, districtPlans: { page: 1, filters: {} } };
   function compatible(m, p) {
     return (
+      !isCommission(m) &&
       (!m.biz || m.biz === un || m.biz === p.biz) &&
       (!m.scope || m.scope === un || m.scope === p.scope) &&
       (!m.jobs?.length || m.jobs.includes(p.job))
@@ -152,7 +157,7 @@
     return versions.filter((v) => v.metricId === m.id).sort((a, b) => b.version - a.version)[0];
   }
   function openCustom(c, m, template, compareMetric = '') {
-    if (fixedMode()) return;
+    if (fixedMode() || isCommission(m)) return;
     if (!allowed(c, 'config') || !window.PerfRuleEditor || !window.PerfRuleStore) return;
     const previous = versionOfMetric(m);
     if (!previous && !template && m.actualKey && m.algorithm === A[0])
@@ -297,6 +302,7 @@
   api.newCustom = newCustom;
   api.resolveMetric = resolveMetric;
   function checkMetric(m) {
+    if (isCommission(m)) return '提成按金额单独核算，不能加入绩效计分项。';
     if (fixedMode()) {
       const master = window.PerfFixedPool.get(m.id);
       if (!m.fixedMetric || !master) return '请选择一期固定指标目录中的指标。';
@@ -345,6 +351,16 @@
       if (err) return m.name + '：' + err;
       if (fixedMode() && !compatible(window.PerfFixedPool.get(m.id), p))
         return m.name + '不适用于当前业务线、层级或岗位。';
+    }
+    if (p.commissions?.length) {
+      const available = window.PerfCommissionPool?.forPlan(p.month, p) || [];
+      const ids = new Set();
+      for (const saved of p.commissions) {
+        const master = available.find(m => m.id === saved.id);
+        if (ids.has(saved.id) || !master || master.version !== saved.version || master.formula !== saved.formula)
+          return '提成指标与当月岗位口径不符，请重新编辑草稿并保存。';
+        ids.add(saved.id);
+      }
     }
     if (!p.people?.length) return '本方案没有可接收人员。';
     return '';
@@ -568,7 +584,7 @@
     if (key === 'library') {
       c.on('[data-filter-form] [name=biz]', 'change', (_, el) => {
         const jobs = el.form.elements.job;
-        const choices = fixedMode() ? fixedJobChoices(c, el.value) : window.PerfMetricBindings.jobs(c, el.value);
+        const choices = libraryJobs(c, el.value);
         jobs.innerHTML = opt(choices, choices.includes(jobs.value) ? jobs.value : '', '全部');
       });
     }
@@ -596,7 +612,7 @@
     );
   }
   function editMetric(c, orig, preset) {
-    if (fixedMode()) return;
+    if (fixedMode() || isCommission(orig || preset)) return;
     if (!allowed(c, 'config')) return;
     const saved = orig?.standardBinding && versionOfMetric(orig);
     const x = {
@@ -878,7 +894,7 @@
     );
   const pages = (window.PerfAdminPages ||= {});
   api.openComparison = (c, metric) => {
-    if (fixedMode()) return window.PerfFixedPoolUI.show(c, metric);
+    if (fixedMode() || isCommission(metric)) return window.PerfFixedPoolUI.show(c, metric);
     if (!allowed(c, 'config')) return c.toast('当前月份的方案配置窗口已关闭。');
     const id = 'config-' + metric.id;
     const jobs = [...metric.jobs].sort().join('|');
@@ -890,15 +906,16 @@
     if (category === C[0]) return openCustom(c, existing || preset, null, metric.id);
     editMetric(c, existing, {...preset, manualScore: metric.manualScore, protection: metric.protection});
   };
-  function fixedJobChoices(c, biz) {
+  function libraryJobs(c, biz) {
+    if (!fixedMode()) return unique([...window.PerfMetricBindings.jobs(c, biz), ...commissionJobs(biz)]);
     const people = c.visiblePeople.filter(p => !biz || biz === un || p.biz === biz);
-    return unique([...people.map(p => p.job), ...fixedMetrics().filter(m => !biz || m.biz === biz || m.biz === un).flatMap(m => m.jobs || [])]);
+    return unique([...people.map(p => p.job), ...fixedMetrics().filter(m => !biz || m.biz === biz || m.biz === un).flatMap(m => m.jobs || []), ...commissionJobs(biz)]);
   }
   function fixedMetricList(c) {
-    const s = ui.library, metrics = fixedMetrics();
+    const s = ui.library, metrics = [...fixedMetrics(), ...commissions];
     const filter = filterBox(c, 'library', [
       ['name', '指标名称'], ['category', '指标分类', unique(metrics.map(m => m.category))],
-      ['biz', '业务线', unique(metrics.map(m => m.biz))], ['job', '适用岗位', fixedJobChoices(c, s.filters.biz)],
+      ['biz', '业务线', unique(metrics.map(m => m.biz))], ['job', '适用岗位', libraryJobs(c, s.filters.biz)],
     ]);
     const rows = validRows(metrics, s);
     const pager = pg(c, 'library', rows.length);
@@ -944,11 +961,11 @@
   };
   function metricList(c) {
     const s = ui.library,
-      ms = c.db.metrics.map((m) => resolveMetric(m, c.month)),
-      jobs = window.PerfMetricBindings.jobs(c, s.filters.biz),
+      ms = [...c.db.metrics.filter(m => !isCommission(m)).map(m => resolveMetric(m, c.month)), ...commissions],
+      jobs = libraryJobs(c, s.filters.biz),
       filters = filterBox(c, 'library', [
         ['name', '指标名称'],
-        ['category', '指标分类', C],
+        ['category', '指标分类', [...C, '提成']],
         ['biz', '业务线', unique(ms.map((m) => m.biz))],
         ['job', '适用岗位', jobs],
       ]),
@@ -962,14 +979,14 @@
       if (m) openCustom(c, m);
     });
     c.on('[data-m-sales]', 'click', () => window.PerfSalesLibrary?.open(c));
-    c.on('[data-m-edit]', 'click', (_, el) =>
-      editMetric(
-        c,
-        c.db.metrics.find((m) => m.id === el.dataset.mEdit),
-      ),
-    );
+    c.on('[data-m-edit]', 'click', (_, el) => {
+      const metric = c.db.metrics.find(m => m.id === el.dataset.mEdit);
+      if (metric) editMetric(c, metric);
+    });
     c.on('[data-m-info]', 'click', (_, el) => {
       const m = ms.find((x) => x.id === el.dataset.mInfo);
+      if (!m) return;
+      if (isCommission(m)) return window.PerfFixedPoolUI.show(c, m);
       c.modal(
         '指标详情 · ' + m.name,
         table(
@@ -1021,7 +1038,7 @@
     c.on('[data-m-export]', 'click', () =>
       c.csv(
         '指标库清单',
-        ['指标名称', '指标分类', '业务线', '适用岗位', '评分标准', '保护配置'],
+        ['指标名称', '指标分类', '业务线', '适用岗位', '评分标准', '保护配置', '固定提成公式', '提成单位'],
         rows.map((m) => [
           m.name,
           m.category,
@@ -1029,11 +1046,13 @@
           m.jobs.join('、') || '全部岗位',
           m.manualScore?.criteria || '',
           m.protection ? protectionSummary(m) : '',
+          isCommission(m) ? m.formula : '',
+          isCommission(m) ? m.unit : '',
         ]),
       ),
     );
     window.PerfExchangeAdmin?.bind(c);
-    const actions =
+    const actions = s.filters.category === '提成' ? button('m-export', '导出', '') :
       (allowed(c, 'config') ? button('m-new', '＋ 新增指标', 'pa-primary') : '') +
       (window.PerfMetricBindings ? button('m-example', '销量达成示例', '') : '') +
       (allowed(c, 'config') && window.PerfRuleEditor ? button('m-custom', '新增自定义指标', '') : '') +
@@ -1046,7 +1065,7 @@
       card(
         '指标列表',
         table(
-          ['指标名称', '指标分类', '业务线', '适用层级', '适用岗位', '计分方式', '配置状态', '操作'],
+          ['指标名称', '指标分类', '业务线', '适用层级', '适用岗位', '计算方式', '配置状态', '操作'],
           rows
             .slice((s.page - 1) * 12, s.page * 12)
             .map((m) =>
@@ -1057,12 +1076,12 @@
                 e(m.scope),
                 e(m.jobs.join('、') || '全部岗位'),
                 e(
-                  m.customRule
+                  isCommission(m) ? m.formula : m.customRule
                     ? m.algorithm || customAlgorithm
                     : m.algorithm || ([C[1], C[2]].includes(m.category) ? '条件调整' : '—'),
                 ),
-                `<span class="pa-badge ${checkMetric(m) ? 'warn' : 'ok'}">${checkMetric(m) ? '待完善' : '可选用'}</span>`,
-                button('m-info', '查看', 'pa-link', m.id) +
+                isCommission(m) ? '固定只读' : `<span class="pa-badge ${checkMetric(m) ? 'warn' : 'ok'}">${checkMetric(m) ? '待完善' : '可选用'}</span>`,
+                isCommission(m) ? button('m-info', '查看指标口径', 'pa-link', m.id) : button('m-info', '查看', 'pa-link', m.id) +
                   (allowed(c, 'config') && (!m.customRule || (m.standardBinding && simpleRatio(m.ruleRecord)))
                     ? button('m-edit', '编辑', 'pa-link', m.id)
                     : '') +
@@ -1099,6 +1118,10 @@
   function protectionSummary(m) {
     return window.PerfRuleEditor.protectionRows(m.protection).slice(1).map(pair => pair.join('：')).join('；');
   }
+  api.commissionBody = p => p.commissions?.length
+    ? '<h3>随方案下发的提成指标</h3>' + table(['提成指标', '固定公式', '单位', '适用月份', '口径版本'],
+      p.commissions.map(m => row([m.name, m.formula, m.unit, m.effectiveFrom + ' 至 ' + m.effectiveTo, 'V' + m.version].map(e))).join(''))
+    : '';
   function planBody(c, p) {
     const data = p.metrics
       .map((m) =>
@@ -1118,7 +1141,7 @@
         ]),
       )
       .join('');
-    return `<p class="pa-note">${e([p.month, p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${table(['指标', '分类', '权重', '计分口径'], data)}<h3>下发记录</h3>${table(
+    return `<p class="pa-note">${e([p.month, p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${table(['指标', '分类', '权重', '计分口径'], data)}${api.commissionBody(p)}<h3>下发记录</h3>${table(
         ['接收人员', '人员编号', ...(c.role === '区域总' ? ['所属小区'] : []), '下发状态'],
         scoped(c, p)
           .map((x) =>
@@ -1160,6 +1183,7 @@
       selectedPeople = source.people?.map((x) => x.id),
       isDirty = Boolean(title);
     const group = () => eligible.find((x) => grp(x) === chosen),
+      commissionChoices = () => window.PerfCommissionPool?.forPlan(c.month, group()) || [],
       participants = () => eligible.filter((x) => grp(x) === chosen),
       available = (m) => compatible(m, group()) && !checkMetric(m),
       pickable = () =>
@@ -1179,7 +1203,7 @@
     refreshDraftMetrics();
     c.modal(
       (rev ? '修订' : editing ? '编辑' : '新建') + '岗位方案',
-      `<form>${field('组织 / 层级 / 岗位', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset><legend>方案指标</legend><div data-items></div><div class="pa-actions" style="justify-content:flex-start;margin:12px 0"><input name="metricSearch" type="search" aria-label="搜索可选指标" placeholder="搜索指标名称"><select name="metric" aria-label="可选指标"></select>${button('add', '加入方案', '')}</div><p class="pa-note" data-total></p></fieldset><fieldset><legend>接收人员</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
+      `<form>${field('组织 / 层级 / 岗位', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset><legend>方案指标</legend><div data-items></div><div class="pa-actions" style="justify-content:flex-start;margin:12px 0"><input name="metricSearch" type="search" aria-label="搜索可选指标" placeholder="搜索指标名称"><select name="metric" aria-label="可选指标"></select>${button('add', '加入方案', '')}</div><p class="pa-note" data-total></p></fieldset><div data-commission-picker></div><fieldset><legend>接收人员</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
       (d) => {
         const f = d.querySelector('form'),
           q = (k) => f.querySelector(k),
@@ -1194,6 +1218,18 @@
               )
               .join('');
           };
+        function drawCommissions(selected = []) {
+          const choices = commissionChoices();
+          const content = choices.map(m => row([
+            '<input type="checkbox" name="commission" value="' + e(m.id) + '" aria-label="' + e(m.name) + '"' +
+              (selected.some(s => s.id === m.id) ? ' checked' : '') + '>',
+            e(m.name), e(m.formula), e(m.unit), e(m.effectiveFrom + ' 至 ' + m.effectiveTo),
+          ])).join('');
+          q('[data-commission-picker]').innerHTML = choices.length
+            ? '<fieldset><legend>随方案下发的提成指标</legend><p class="pa-note">勾选后随本版方案通知接收人员。提成按金额单独核算。</p>' +
+              table(['选择', '提成指标', '固定公式', '单位', '适用月份'], content) + '</fieldset>'
+            : '';
+        }
         const drawTotal = () => {
           const b = pct(sum(items.filter((m) => m.category === C[0]))),
             a = pct(sum(items.filter((m) => m.category === C[3])));
@@ -1290,9 +1326,11 @@
           refreshDraftMetrics();
           if (!isDirty) f.elements.title.value = group().job + '月度绩效方案';
           draw();
+          drawCommissions();
           drawRecipients();
         };
         draw();
+        drawCommissions(source.commissions || []);
         drawRecipients();
         q('[data-cancel]').onclick = () => c.close();
         f.onsubmit = (ev) => {
@@ -1300,6 +1338,7 @@
           if (!allowed(c, 'config')) return;
           const g = group(),
             list = Array.from(f.querySelectorAll('[name=recipients]:checked')).map((el) => el.value),
+            selectedCommissions = new Set(Array.from(f.querySelectorAll('[name=commission]:checked'), el => el.value)),
             record = {
               id: editing ? orig.id : id(),
               title: f.elements.title.value.trim(),
@@ -1315,6 +1354,7 @@
                 .filter((p) => list.includes(p.id))
                 .map(recipientSnapshot),
               metrics: clone(items),
+              commissions: commissionChoices().filter(m => selectedCommissions.has(m.id)),
               updatedAt: now(),
               createdBy: c.role,
             };
@@ -1394,9 +1434,18 @@
         return checkPlan(p);
       });
     const errs = errors();
+    const hasCommissions = plans.some(p => p.commissions?.length);
+    const preview = table(
+      ['方案', '组织 / 岗位', '接收人员', ...(hasCommissions ? ['随方案下发的提成指标及公式'] : []), '校验'],
+      plans.map((p, i) => row([
+        e(p.title) + ' · V' + e(p.version), e(p.org) + ' / ' + e(p.job), e(p.people.map(x => x.name).join('、')),
+        ...(hasCommissions ? [(p.commissions || []).map(m => e(m.name) + ' · ' + e(m.formula)).join('<br>') || '—'] : []),
+        e(errs[i] || '可下发'),
+      ])).join(''),
+    );
     c.modal(
       '方案下发预览',
-      `${table(['方案', '组织 / 岗位', '接收人员', '校验'], plans.map((p, i) => row([e(p.title) + ' · V' + e(p.version), e(p.org) + ' / ' + e(p.job), e(p.people.map((x) => x.name).join('、')), e(errs[i] || '可下发')])).join(''))}<p class="pa-note">确认下发后，所选人员可在「我的绩效」查看本版本的指标和计分口径。修订版下发后生效，原版本可在「岗位方案通知」中查看。</p><p role="alert" class="pa-error"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button data-confirm-release class="pa-primary" ${errs.some(Boolean) ? 'disabled' : ''}>确认下发（${plans.length} 个方案）</button></footer>`,
+      `${preview}<p class="pa-note">确认下发后，所选人员可在「我的绩效」查看本版本的指标和口径。修订版下发后生效，原版本可在「岗位方案通知」中查看。</p><p role="alert" class="pa-error"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button data-confirm-release class="pa-primary" ${errs.some(Boolean) ? 'disabled' : ''}>确认下发（${plans.length} 个方案）</button></footer>`,
       (d) => {
         d.querySelector('[data-cancel]').onclick = () => c.close();
         d.querySelector('[data-confirm-release]').onclick = () => {
