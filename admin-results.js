@@ -68,12 +68,12 @@
                     by: taskOwner(p, m),
                   };
               }
-              const fixed = pl.metrics.some(m => m.fixedMetric);
-              const initial = compute({ p, pl, r }, !fixed);
+              const hasSourceBindings = pl.metrics.some(m => m.fixedMetric || m.actualKey || usesRule(m));
+              const initial = compute({ p, pl, r }, !hasSourceBindings);
               if (initial.value != null) {
                 r.state = '已发布';
                 r.published = '演示初始发布';
-                if (fixed) r.calculationSnapshot = copy(initial);
+                r.calculationSnapshot = copy(initial);
                 r.log.push({ at: '演示初始发布', role: '后台HRBP', text: '本期示例核对并发布' });
               }
             }

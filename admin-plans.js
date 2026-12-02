@@ -88,6 +88,35 @@
       version: m.version || 1,
     };
   }
+  // Earlier quantity examples stored the monthly target in the plan. New drafts
+  // reference the two monthly data fields while issued versions retain their snapshot.
+  const demoQuantities = new Map([
+    ['成交目标达成', ['demoDealsActual', 'demoDealsTarget']],
+    ['销量目标达成', ['demoSalesActual', 'demoSalesTarget']],
+    ['有效回访量', ['demoVisitsActual', 'demoVisitsTarget']],
+    ['按时完成量', ['demoOnTimeActual', 'demoOnTimeTarget']],
+    ['交付完成量', ['demoDeliveryActual', 'demoDeliveryTarget']],
+    ['服务工单完成量', ['demoServiceActual', 'demoServiceTarget']],
+    ['活动有效线索', ['demoMarketActual', 'demoMarketTarget']],
+    ['内容有效线索', ['demoMediaActual', 'demoMediaTarget']],
+  ]);
+  function bindDemoQuantity(m) {
+    if (!m.fixedMetric && m.targetMode === 'field' && m.actualKey && m.targetKey && Object.hasOwn(m, 'target')) {
+      const copy = { ...m };
+      delete copy.target;
+      return copy;
+    }
+    if (m.fixedMetric || m.category !== C[0] || m.algorithm !== A[0] ||
+        m.actualKey || m.targetKey || m.ruleRecord || m.customRule || m.targetMode === 'fixed') return m;
+    const keys = demoQuantities.get(m.name);
+    if (!keys) return m;
+    const [actualKey, targetKey] = keys;
+    const field = window.PerfMetricBindings?.sourceFields.find(f => f.key === actualKey);
+    if (!field || (field.biz !== un && m.biz !== field.biz && m.business !== field.biz)) return m;
+    const bound = { ...m, source: field.label, actualKey, targetKey, targetMode: 'field', readingUnit: field.unit };
+    delete bound.target;
+    return bound;
+  }
   const pg = (c, page, total) => {
     const s = ui[page],
       max = Math.max(1, Math.ceil(total / 12));
@@ -338,7 +367,15 @@
         return '请填写触发条件和非负的调整系数。';
     } else {
       if (!m.source?.trim() || !A.includes(m.algorithm)) return '请在指标库补全业务值和计分方式。';
-      if (m.algorithm === A[0] && (!num(m.target) || +m.target <= 0)) return '达成率的目标值须大于零。';
+      if (m.algorithm === A[0]) {
+        if (m.targetMode === 'field') {
+          const fields = window.PerfRuleStore?.fields?.() || window.PerfMetricBindings?.sourceFields || [];
+          if (![m.actualKey, m.targetKey].every(key => fields.some(f => f.key === key && f.type === 'number')))
+            return '请在指标库绑定实际值与目标值字段。';
+        } else if (m.targetMode === 'fixed') {
+          if (!num(m.target) || +m.target <= 0) return '固定计分标准须大于零。';
+        } else return '请在指标库绑定实际值与目标值字段，再下发方案。';
+      }
       if (m.algorithm !== A[0]) {
         if (!m.bands || window.PFCalc?.bandError?.(m)) return '请补全有效的分档口径。';
       }
@@ -464,6 +501,10 @@
           add({ business: group.biz, scope: group.scope, job: group.job, ...m });
       db.catalogInitialized = true;
     }
+    db.metrics = db.metrics.map(bindDemoQuantity);
+    for (const plan of db.plans) {
+      if (plan.status === '草稿') plan.metrics = plan.metrics.map(bindDemoQuantity);
+    }
     if (window.PerfRuleEditor && !db.protectionTemplatesAdded) {
       const examples = [['store', '新店保护', [1, 0.85]], ['employee', '新员工保护', [1, 1]]].map(([kind, name, coefficients]) => normalize({
         id: 'demo-protection-' + kind, name: '示例 · ' + name, category: C[1], biz: '销售',
@@ -489,7 +530,8 @@
             z.scope === x.scope &&
             z.jobs.join('|') === x.jobs.join('|'),
         );
-        return { ...x, id: linked?.id || x.id, weight: m.weight ?? 0 };
+        const snapshot = { ...x, id: linked?.id || x.id, weight: m.weight ?? 0 };
+        return p.stage === 'active' ? snapshot : bindDemoQuantity(snapshot);
       });
       for (const [index, a] of (p.adjustments || []).entries()) {
         if (!a?.name) continue;
@@ -639,7 +681,7 @@
       orig ? '编辑指标' : '新增指标',
       `<form><div class="pa-form-grid">${field('指标名称', input('name', x.name, 'required maxlength="100" autofocus'))}${field('指标分类', sel('category', C, x.category || C[0]))}${field('业务线', sel('biz', bizes, x.biz || un))}${field('适用层级', sel('scope', scopes, x.scope || un))}${jobsPicker()}</div>${field('指标定义', `<textarea required name="definition" maxlength="2000">${e(x.definition)}</textarea>`)}<fieldset data-kind="base"><legend>基础绩效计分</legend><div class="pa-form-grid">${field('计分方式', sel('algorithm', A, A.includes(x.algorithm) ? x.algorithm : A[0]))}
       ${field('实际值字段', '<select name="actualKey"></select>')}
-      <label data-target-mode>目标来源${sel('targetMode', ['读取已有目标', '使用固定目标'], x.targetMode === 'fixed' || (orig && !x.targetKey && num(x.target)) ? '使用固定目标' : '读取已有目标')}</label>
+      <label data-target-mode>目标来源${sel('targetMode', ['读取已有目标', '使用固定目标'], x.targetMode === 'fixed' ? '使用固定目标' : '读取已有目标')}</label>
       <label data-target-field>目标值字段<select name="targetKey"></select></label>
       <label data-target>固定目标值${input('target', x.target ?? '', 'type="number" step="any"')}</label>
       </div><p data-readout class="pa-note" aria-live="polite"></p>
@@ -1017,7 +1059,9 @@
                   ? [
                       ['业务值', m.source],
                       ['计分方式', m.algorithm],
-                      ['目标值 / 分档', m.algorithm === A[0] ? m.target : m.bands],
+                      m.algorithm === A[0] && m.targetMode === 'field'
+                        ? ['目标值字段', window.PerfMetricBindings.numberFields(c, m.biz).find(f => f.key === m.targetKey)?.label || m.targetKey]
+                        : ['计分标准 / 分档', m.algorithm === A[0] ? (m.targetMode === 'fixed' ? m.target : '待绑定大数据字段') : m.bands],
                     ]
                   : [
                       ['触发条件', m.condition],
@@ -1128,6 +1172,24 @@
     ? '<h3>随方案下发的提成指标</h3>' + table(['提成指标', '固定公式', '单位', '适用月份', '口径版本'],
       p.commissions.map(m => row([m.name, m.formula, m.unit, m.effectiveFrom + ' 至 ' + m.effectiveTo, 'V' + m.version].map(e))).join(''))
     : '';
+  function hasMonthlyReadings(m) {
+    if (m.fixedMetric || m.category !== C[0] || m.targetMode !== 'field' || !m.targetKey || !m.actualKey) return false;
+    if (!m.ruleRecord) return true;
+    if (!simpleRatio(m.ruleRecord)) return false;
+    const [actual, target] = m.ruleRecord.rule.branches[0].action.value.args;
+    return actual.field === m.actualKey && target.field === m.targetKey;
+  }
+  function monthlyReadout(m, people, month, fields) {
+    if (!people.length) return '选择接收人员后显示';
+    if (people.length > 1) return '按接收人员分别取数';
+    const readings = window.PerfMetricBindings.values(month, people[0]);
+    function formatField(key) {
+      const value = readings[key];
+      if (value == null || value === '') return '待回传';
+      return String(value) + (fields.get(key)?.unit || m.readingUnit || '');
+    }
+    return '目标 ' + formatField(m.targetKey) + '　实际 ' + formatField(m.actualKey);
+  }
   function planBody(c, p) {
     const data = p.metrics
       .map((m) =>
@@ -1136,12 +1198,13 @@
           e(m.category),
           weighted(m) ? e(m.weight) + '%' : '—',
           e(
-            m.fixedMetric ? [m.formula, m.scoring].filter(Boolean).join('；') : m.protection ? protectionSummary(m) : m.ruleRecord
+            m.fixedMetric ? [m.formula, m.scoring].filter(Boolean).join('；') : m.protection ? protectionSummary(m) : hasMonthlyReadings(m) && !m.ruleRecord
+              ? '实际值 ÷ 本期目标（大数据按考核月、人员提供）' : m.ruleRecord
               ? metricRuleLabel(m)
               : m.category === C[3]
                 ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分 · ${m.manualScore?.criteria || '待配置'}`
                 : m.category === C[0]
-                  ? m.algorithm + ' · ' + (m.algorithm === A[0] ? m.target : m.bands)
+                  ? m.algorithm + ' · ' + (m.algorithm !== A[0] ? m.bands : p.status === '草稿' && m.targetMode !== 'fixed' ? '待绑定大数据字段' : m.target)
                   : `${m.condition || '待配置'} · ${m.adjustValue ?? '—'} ${m.unit || '系数'}`,
           ),
         ]),
@@ -1199,9 +1262,10 @@
     function refreshDraftMetrics() {
       items = items.map((m) => {
         const master = c.db.metrics.find((x) => x.id === m.id);
-        if (!master) return m;
+        if (!master) return bindDemoQuantity(m);
         const next = resolveMetric(master, c.month, group());
-        if (next.fixedMetric || next.protection || m.protection || next.customRule || m.customRule || m.ruleRecord)
+        if (next.fixedMetric || next.protection || m.protection || next.customRule || m.customRule || m.ruleRecord ||
+            (next.category === C[0] && next.algorithm === A[0]))
           return { ...clone(next), weight: m.weight };
         return m;
       });
@@ -1209,7 +1273,7 @@
     refreshDraftMetrics();
     c.modal(
       (rev ? '修订' : editing ? '编辑' : '新建') + '岗位方案',
-      `<form>${field('组织 / 层级 / 岗位', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset><legend>方案指标</legend><div data-items></div><div class="pa-actions" style="justify-content:flex-start;margin:12px 0"><input name="metricSearch" type="search" aria-label="搜索可选指标" placeholder="搜索指标名称"><select name="metric" aria-label="可选指标"></select>${button('add', '加入方案', '')}</div><p class="pa-note" data-total></p></fieldset><div data-commission-picker></div><fieldset><legend>接收人员</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
+      `<form>${field('组织 / 层级 / 岗位', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset><legend>方案指标</legend><p class="pa-note">目标值和实际值由大数据按考核月和考核对象提供。</p><div data-items></div><div class="pa-actions" style="justify-content:flex-start;margin:12px 0"><input name="metricSearch" type="search" aria-label="搜索可选指标" placeholder="搜索指标名称"><select name="metric" aria-label="可选指标"></select>${button('add', '加入方案', '')}</div><p class="pa-note" data-total></p></fieldset><div data-commission-picker></div><fieldset><legend>接收人员</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
       (d) => {
         const f = d.querySelector('form'),
           q = (k) => f.querySelector(k),
@@ -1244,6 +1308,8 @@
         };
         const draw = () => {
           const opts = pickable().filter((m) => m.name.includes(f.elements.metricSearch.value.trim()));
+          const recipients = participants().filter(person => selectedPeople.includes(person.id));
+          const fields = new Map(window.PerfMetricBindings.numberFields(c, group().biz).map(field => [field.key, field]));
           q('[name=metric]').innerHTML =
             '<option value="">选择要加入的指标</option>' +
             C.map(
@@ -1255,16 +1321,17 @@
             ).join('');
           q('[data-items]').innerHTML = items.length
             ? table(
-                ['指标名称', '指标分类', '本期目标 / 口径', '权重（%）', '操作'],
+                ['指标名称', '指标分类', '大数据取值 / 计分口径', '权重（%）', '操作'],
                 items
                   .map((m, i) =>
                     row([
                       e(m.name),
                       e(m.category),
-                      m.fixedMetric ? e(m.formula) : m.protection ? e(protectionSummary(m)) : m.ruleRecord
+                      hasMonthlyReadings(m) ? e(monthlyReadout(m, recipients, c.month, fields))
+                        : m.fixedMetric ? e(m.formula) : m.protection ? e(protectionSummary(m)) : m.ruleRecord
                         ? e(metricRuleLabel(m))
                         : m.category === C[0] && m.algorithm === A[0]
-                          ? `<input data-plan-target="${i}" type="number" step="any" style="width:83px" aria-label="${e(m.name)}本期目标" value="${e(m.target)}">`
+                          ? (m.targetMode === 'fixed' ? e('计分标准 ' + m.target) : '待绑定大数据字段')
                           : e(
                               m.category === C[3]
                                 ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分`
@@ -1281,13 +1348,6 @@
                   .join(''),
               )
             : '<p class="pa-note">请选择基础绩效指标。需要人工评分时，再加入行为评价并填写比例。</p>';
-          q('[data-items]')
-            .querySelectorAll('[data-plan-target]')
-            .forEach(
-              (el) =>
-                (el.oninput = () =>
-                  (items[+el.dataset.planTarget].target = el.value === '' ? '' : +el.value)),
-            );
           q('[data-items]')
             .querySelectorAll('[data-weight]')
             .forEach(
@@ -1322,6 +1382,10 @@
           draw();
         };
         f.elements.metricSearch.oninput = draw;
+        q('[data-people]').onchange = () => {
+          selectedPeople = Array.from(f.querySelectorAll('[name=recipients]:checked'), el => el.value);
+          draw();
+        };
         f.elements.title.oninput = () => {
           isDirty = true;
         };
@@ -1331,13 +1395,13 @@
           items = items.filter((m) => compatible(m, group()));
           refreshDraftMetrics();
           if (!isDirty) f.elements.title.value = group().job + '月度绩效方案';
+          drawRecipients();
           draw();
           drawCommissions();
-          drawRecipients();
         };
+        drawRecipients();
         draw();
         drawCommissions(source.commissions || []);
-        drawRecipients();
         q('[data-cancel]').onclick = () => c.close();
         f.onsubmit = (ev) => {
           ev.preventDefault();

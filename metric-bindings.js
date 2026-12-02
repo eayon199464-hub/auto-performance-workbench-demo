@@ -11,12 +11,15 @@
   const startDates = { E001: '2026-11-15', E011: '2026-11-16' };
   const salesKeys = ['demoSalesActual', 'demoSalesTarget'];
   const sourceFields = [
-    ['销售', ...salesKeys, '当月实际销量', '当月销量目标'],
-    ['交付', 'demoDeliveryActual', 'demoDeliveryTarget', '当月实际交付量', '当月交付目标'],
-    ['售后', 'demoServiceActual', 'demoServiceTarget', '当月已完成工单数', '当月工单目标'],
-    ['市场', 'demoMarketActual', 'demoMarketTarget', '当月活动有效线索数', '当月活动线索目标'],
-    ['新媒体', 'demoMediaActual', 'demoMediaTarget', '当月内容有效线索数', '当月内容线索目标'],
-  ].flatMap(([biz, actual, target, actualLabel, targetLabel]) =>
+    ['销售', ...salesKeys, '当月实际销量', '当月销量目标', '台'],
+    ['交付', 'demoDeliveryActual', 'demoDeliveryTarget', '当月实际交付量', '当月交付目标', '台'],
+    ['售后', 'demoServiceActual', 'demoServiceTarget', '当月已完成工单数', '当月工单目标', '单'],
+    ['市场', 'demoMarketActual', 'demoMarketTarget', '当月活动有效线索数', '当月活动线索目标', '条'],
+    ['新媒体', 'demoMediaActual', 'demoMediaTarget', '当月内容有效线索数', '当月内容线索目标', '条'],
+    ['销售', 'demoDealsActual', 'demoDealsTarget', '当月有效成交单数', '当月成交单数目标', '单'],
+    ['通用', 'demoVisitsActual', 'demoVisitsTarget', '当月有效回访次数', '当月有效回访目标', '次'],
+    ['通用', 'demoOnTimeActual', 'demoOnTimeTarget', '当月按时完成件数', '当月按时完成目标', '件'],
+  ].flatMap(([biz, actual, target, actualLabel, targetLabel, unit]) =>
     [
       [actual, actualLabel, '大数据 · 业务实绩'],
       [target, targetLabel, '大数据 · 目标管理'],
@@ -24,18 +27,24 @@
       key,
       label,
       type: 'number',
+      unit,
       grain: '人员',
       source,
       biz,
       demo: true,
-      availability: biz === '销售' ? '有示例回传' : '待接入',
+      availability: ['销售', '市场', '通用'].includes(biz) ? '有示例回传' : '待接入',
     })),
   );
   function demoValues(period, person) {
     if (!person) return {};
     const values = {};
     if (period === examplePeriod && person.id === examplePerson.id && person.biz === '销售')
-      Object.assign(values, { demoSalesActual: 120, demoSalesTarget: 100 });
+      Object.assign(values, {
+        demoSalesActual: 120, demoSalesTarget: 100, demoDealsActual: 61, demoDealsTarget: 50,
+        demoVisitsActual: 19, demoVisitsTarget: 20, demoOnTimeActual: 18, demoOnTimeTarget: 20,
+      });
+    if (period === examplePeriod && person.id === 'E004' && person.biz === '市场')
+      Object.assign(values, { demoMarketActual: 42, demoMarketTarget: 50 });
     // Synthetic master-data examples. An actual period/subject receipt wins in rule-model.values.
     if (Object.hasOwn(openingDates, person.store)) values.storeOpeningDate = openingDates[person.store];
     if (Object.hasOwn(startDates, person.id)) values.employeeStartDate = startDates[person.id];
