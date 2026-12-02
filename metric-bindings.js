@@ -45,6 +45,10 @@
       });
     if (period === examplePeriod && person.id === 'E004' && person.biz === '市场')
       Object.assign(values, { demoMarketActual: 42, demoMarketTarget: 50 });
+    if (period === examplePeriod && person.id === 'E121' && person.biz === '交付')
+      Object.assign(values, { demoDeliveryActual: 54, demoDeliveryTarget: 60 });
+    if (period === examplePeriod && person.id === 'E122' && person.biz === '市场')
+      Object.assign(values, { demoMarketActual: 48, demoMarketTarget: 50 });
     // Synthetic master-data examples. An actual period/subject receipt wins in rule-model.values.
     if (Object.hasOwn(openingDates, person.store)) values.storeOpeningDate = openingDates[person.store];
     if (Object.hasOwn(startDates, person.id)) values.employeeStartDate = startDates[person.id];
@@ -80,7 +84,7 @@
     });
   }
   function values(period, person) {
-    return store()?.values(period, person) || demoValues(period, person);
+    return (store() || root.PerfFixedFacts)?.values(period, person) || demoValues(period, person);
   }
   function preview(c, key, person) {
     const field = (store()?.fields() || sourceFields).find((f) => f.key === key);

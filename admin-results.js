@@ -13,11 +13,36 @@
     );
   const finite = (v) => v !== null && v !== undefined && String(v).trim() !== '' && Number.isFinite(+v),
     fmt = (v) => (finite(v) ? String(Number((+v).toFixed(4))) : '—'),
-    now = () => new Date().toLocaleString('zh-CN', { hour12: false }),
-    owner = (p) => window.PerfAdmin?.isDistrictSubject?.(p) ? '区域总' : p.scope === '一线（1+N）' ? '后台业务老师' : null;
+    now = () => new Date().toLocaleString('zh-CN', { hour12: false });
   const assignPending = '办理人待核对';
-  const taskOwner = (p, metric) => metric.category === floor ? '后台HRBP' : owner(p);
-  const taskStatus = x => x.r.manual[x.m.id] ? '已确认' : taskOwner(x.p, x.m) ? '待确认' : assignPending;
+  const front = p => p.scope === '一线（1+N）' && !!p.store;
+  const storePenalty = (p,m) => front(p) && m.category === penalty;
+  function taskOwner(p, m) {
+    if (m.category === floor) return '后台HRBP';
+    const district = window.PerfAdmin?.isDistrictSubject?.(p);
+    if (!front(p) && !district && !(p.scope === '区域中台' && m.category === penalty && !['区域总','区域负责人'].includes(p.job))) return null;
+    if (m.category === penalty) return front(p) ? '1+N总经理' : '后台业务老师';
+    if (m.category === behavior) return front(p) ? (window.PerfPlans.isComprehensive(m) ? '1+N店长' : '后台业务老师') : '区域总';
+    return null;
+  }
+  const talkFor = (x,m) => {
+    const t = x.r.penaltyTalks?.[m.id];
+    return t?.confirmed === true && t.employeeId === x.p.id && t.by === '1+N店长' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(t.date) && t.summary?.trim() ? t : null;
+  };
+  function completed(x,m,historical = locked(x)) {
+    const t = x.r.manual[m.id];
+    if (historical || !t || ![behavior,penalty].includes(m.category)) return t;
+    if (t.by !== taskOwner(x.p,m) || (t.apply && storePenalty(x.p,m) && !talkFor(x,m))) return null;
+    return t;
+  }
+  const taskStatus = x => {
+    if (completed(x,x.m)) return '已确认';
+    const owner = taskOwner(x.p,x.m);
+    if (!owner) return assignPending;
+    if (storePenalty(x.p,x.m)) return talkFor(x,x.m) ? '待总经理确认' : '拟扣罚须先谈话';
+    return '待' + owner + (x.m.category === behavior ? '评分' : '确认');
+  };
   const btn = (a, id, t, off = false) =>
       `<button type="button" class="pa-link" data-pr-${a}="${e(id)}" ${off ? 'disabled' : ''}>${e(t)}</button>`,
     tag = (t) => `<span class="pa-tag">${e(t)}</span>`,
@@ -51,7 +76,7 @@
                       ? 0
                       : Math.round((+m.target || 50) * (n === 11 ? 1.22 : 0.94 + (n % 8) * 0.05));
               }
-            if ((p.id === 'E011' || p.id === 'E004') && owner(p)) {
+            if ((p.id === 'E011' || p.id === 'E004') && (front(p) || window.PerfAdmin?.isDistrictSubject?.(p))) {
               for (const m of pl.metrics) {
                 if (m.category === behavior)
                   r.manual[m.id] = {
@@ -81,13 +106,20 @@
         }
         const x = { key, p, pl, r, db: c.db, period: c.month };
         if (locked(x) && !r.calculationSnapshot) r.calculationSnapshot = copy(compute(x, true));
+        // Older published fixed-formula snapshots kept the inputs only in each metric's calculation.
+        const snapshot = r.calculationSnapshot;
+        if (snapshot?.ds) for (const item of snapshot.ds) {
+          if (!item.fixedReading || snapshot.rules?.some(rule => rule.evidenceOnly && rule.subject === item.m.name)) continue;
+          const inputs = fixedInputRule(item.m, item.fixedReading);
+          if (inputs) (snapshot.rules ||= []).push(inputs);
+        }
         return x;
       });
   const byId = (c, id) => records(c).find((x) => x.p.id === id && x.pl),
     locked = (x) => x.r.state !== '待月结',
     pending = (x) =>
       x.r.changes.some((z) => ['待VHOME回执', '待大数据回传'].includes(z.state)) ||
-      x.r.appeals.some((z) => z.state === '待处理') ||
+      x.r.appeals.some(appealOpen) ||
       window.PerfRuleFactsUI?.pending(x);
   function money(m) {
     return (
@@ -106,6 +138,11 @@
   }
   function calc(x) {
     return (x.r && locked(x) && x.r.calculationSnapshot) || compute(x, !!x.r && locked(x));
+  }
+  function fixedInputRule(m, reading) {
+    if (![base, floor].includes(m.category)) return null;
+    const fields = reading.inputs.filter(f => f.key !== 'periodEnd').map(f => ({ field:f, value:f.value }));
+    return fields.length ? {subject:m.name, evidenceOnly:true, fields} : null;
   }
   function compute(x, historical = false) {
     if (!x.pl) return { value: null, reason: '未下发方案', ds: [] };
@@ -147,7 +184,7 @@
     };
     const ds = x.pl.metrics.map((m) => {
       const v = x.r.values[m.id],
-        t = x.r.manual[m.id];
+        t = completed(x,m,historical);
       let score = null,
         part = null,
         msg = '',
@@ -159,11 +196,13 @@
         fixedReading = window.PerfFixedPool.calculate(m, {
           month: period, person: x.p, manual: t, values: historical ? {} : x.r.fixedInputs,
         });
+        const inputs = !historical && fixedInputRule(m, fixedReading);
+        if (inputs) rules.push(inputs);
         input = fixedReading.actual;
         target = fixedReading.target;
       }
       try {
-        if (!t && [behavior, penalty].includes(m.category) && !owner(x.p)) throw Error(assignPending);
+        if (!t && [behavior, penalty].includes(m.category) && !taskOwner(x.p,m)) throw Error(assignPending);
         if (m.category === base || m.category === behavior) {
           if (!finite(m.weight) || +m.weight <= 0) throw Error('权重异常');
           weight += +m.weight;
@@ -337,9 +376,9 @@
           condition: hit.label,
           adjustValue: hit.operand,
         };
-        const confirmed = x.r.manual[token];
+        const confirmed = completed(x,audit.task,historical);
         if (!confirmed) {
-          const approver = owner(x.p);
+          const approver = taskOwner(x.p,audit.task);
           reason = approver ? '待' + approver + '确认规则扣罚' : assignPending;
           audit.status = 'pendingApproval';
           audit.reason = reason;
@@ -376,9 +415,25 @@
       c.refresh();
     },
     canFix = (c) => ['后台HRBP', '后台业务老师', '区域总', '1+N店长'].includes(c.role),
-    canTask = (c, x, m) =>
-      (c.role === owner(x.p) && [behavior, penalty].includes(m.category)) ||
-      (m.category === floor && !m.protection && c.role === '后台HRBP');
+    canTask = (c, x, m) => c.visiblePeople.some(p => p.id === x.p.id) && (
+      c.role === taskOwner(x.p,m) || (storePenalty(x.p,m) && c.role === '1+N店长')
+    );
+  function taskAction(c,x,m) {
+    if (!canTask(c,x,m) || locked(x)) return '';
+    const t = completed(x,m);
+    if (storePenalty(x.p,m) && c.role === '1+N店长') {
+      return talkFor(x,m) ? '' : '登记谈话结果';
+    }
+    if (m.category === behavior) return t ? '修改评分' : '填写评分';
+    return t ? '修改确认' : '确认是否适用';
+  }
+  function talkSummary(t) {
+    return '谈话日期 ' + t.date + '，店长与员工已在线下确认。谈话结论：' + t.summary;
+  }
+  function manualEvidence(x,m) {
+    const confirmation = completed(x,m), talk = talkFor(x,m);
+    return [confirmation?.why, confirmation?.by, talk && talkSummary(talk)].filter(Boolean).join(' · ');
+  }
   function form(c, title, body, submit, fn, setup) {
     c.modal(
       title,
@@ -426,14 +481,33 @@
     const q = lookup(c, id, i);
     if (!q?.m) return;
     const { x, m } = q;
-    const permitted = () => canTask(c, x, m) && !locked(x) && active(c, 'evaluation');
+    const permitted = () => Boolean(taskAction(c,x,m)) && active(c, 'evaluation');
     if (!permitted()) return;
+    if (storePenalty(x.p,m) && c.role === '1+N店长') {
+      const today = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai'}).format(new Date());
+      form(c, '登记绩效谈话 · ' + x.p.name,
+        note(m.name + '。请在与员工谈话并取得双方确认后登记。') +
+        field('谈话日期', '<input name="date" type="date" max="' + today + '" required>') +
+        field('双方确认的扣罚事项与谈话结论', memo('summary')) +
+        '<label><input type="checkbox" name="confirmed" required> 店长与员工本人已就上述事项完成谈话并确认</label>',
+        '提交给1+N总经理', f => {
+          if (!permitted()) return '当前无法登记谈话';
+          if (!f.confirmed || !f.summary?.trim() || !f.date || f.date > today) return '请核对谈话日期、结论和双方确认情况';
+          (x.r.penaltyTalks ||= {})[m.id] = {date:f.date, summary:f.summary.trim(), employeeId:x.p.id, confirmed:true, by:c.role, at:now()};
+          // A newly recorded deduction must be reviewed even if an earlier check found no incident.
+          delete x.r.manual[m.id];
+          save(c,x,'登记'+m.name+'绩效谈话，双方已确认，待1+N总经理核对。');
+        });
+      return;
+    }
+    const talk = talkFor(x,m), needsTalk = storePenalty(x.p,m);
     const scored = m.category === behavior,
-      t = x.r.manual[m.id],
+      t = completed(x,m),
       v = m.manualScore || {};
     form(
       c,
       `${m.name} · ${x.p.name}`,
+      (needsTalk ? note(talk ? talkSummary(talk) : '如拟扣罚，请先由店长登记双方已确认的谈话结果。本期没有扣罚事项可直接确认不适用。') : '') +
       note(
         scored
           ? `${v.criteria || '评分标准待配置'}（${fmt(v.min)} 至 ${fmt(v.max)} 分）`
@@ -446,7 +520,7 @@
             )
           : field(
               '条件是否触发',
-              `<select name="apply" required><option value="">请选择</option><option value="否" ${t?.apply === false ? 'selected' : ''}>否，不适用</option><option value="是" ${t?.apply ? 'selected' : ''}>是，按方案执行</option></select>`,
+              `<select name="apply" required><option value="">请选择</option><option value="否" ${t?.apply === false ? 'selected' : ''}>否，不适用</option><option value="是" ${needsTalk && !talk ? 'disabled' : ''} ${t?.apply ? 'selected' : ''}>是，按方案执行</option></select>`,
             )) +
         field(
           '确认依据',
@@ -461,6 +535,8 @@
           (!finite(f.score) || !finite(v.min) || !finite(v.max) || +f.score < +v.min || +f.score > +v.max)
         )
           return '评分超出本期方案范围';
+        if (!scored && !['是','否'].includes(f.apply)) return '请选择是否适用';
+        if (needsTalk && f.apply === '是' && !talkFor(x,m)) return '须先完成绩效谈话并登记双方确认结果';
         x.r.manual[m.id] = {
           score: scored ? +f.score : null,
           apply: !scored && f.apply === '是',
@@ -530,6 +606,7 @@
     const permitted = () =>
       canFix(c) &&
       m.category === base &&
+      !m.fixedMetric &&
       !m.actualKey &&
       !usesRule(m) &&
       x.r.state !== '已归档' &&
@@ -598,6 +675,7 @@
           x.r.values[z.metric] = z.value;
           z.batch = f.trace.trim();
           z.state = '已同步';
+          z.returnedAt = new Date().toISOString();
           x.r.state = '待月结';
           delete x.r.calculationSnapshot;
           delete x.r.confirmed;
@@ -641,9 +719,7 @@
     archive: ['已发布', '已归档', '归档结果'],
   };
   function archiveWait(c, x) {
-    const regional = x.p.scope === '区域中台';
-    if (c.hasEnded('appeal') || (regional && x.r.confirmed)) return '';
-    if (regional) return '待本人确认结果，或申诉期结束后归档。';
+    if (c.hasEnded('appeal')) return '';
     const end = c.db.periods?.[c.month]?.appeal?.end;
     return end
       ? '申诉期尚未结束，截止时间为 ' + end.replace('T', ' ') + '。'
@@ -677,19 +753,38 @@
   const appealAttachments = a => a.attachments ?? a.attachment;
   const ownAppeal = (c, x) =>
     ['小区', '1线员工'].includes(c.role) && x.p.id === window.PFIdentity?.employeeId();
-  const canReadAppealEvidence = (c, x) =>
-    !!x && c.visiblePeople.some(p => p.id === x.p.id) && (ownAppeal(c, x) || c.role === owner(x.p));
+  const appealOpen = a => ['待处理', '待审核', '待明确审批人', '已通过待调整'].includes(a.state);
+  function appealItems(x) {
+    const items = new Map(x.pl.metrics.map(m => [m.id, m]));
+    for (const rule of calc(x).rules || []) if (rule.task) items.set(rule.task.id, rule.task);
+    return [...items.values()];
+  }
+  function appealMetric(x, a) {
+    const items = appealItems(x);
+    if (a.metricId) return items.find(m => m.id === a.metricId);
+    const matching = items.filter(m => m.name === a.item);
+    return matching.length === 1 ? matching[0] : null;
+  }
+  function appealOwner(x, a) {
+    const metric = appealMetric(x, a);
+    if (!metric) return null;
+    if (x.p.scope === '一线（1+N）' && window.PerfPlans.isComprehensive(metric)) return null;
+    return '后台业务老师';
+  }
+  const appealRoute = (x, a) => appealOwner(x, a) ? '后台业务部门' : '审批人待明确';
+  const appealState = (x, a) => a.state === '待处理' ? (appealOwner(x, a) ? '待审核' : '待明确审批人') : a.state;
+  const canReviewAppeal = (c, x, a) => c.role === appealOwner(x, a) && c.visiblePeople.some(p => p.id === x.p.id);
+  const canReadAppealEvidence = (c, x, a) => !!x &&
+    (ownAppeal(c, x) || canReviewAppeal(c, x, a));
   const evidenceSlot = '<div class="pa-appeal-evidence" data-pr-evidence></div>';
   function showEvidence(container, a) {
     window.PerfAppealEvidence.view(container, appealAttachments(a));
   }
   function appeal(c, x) {
     const mine = r =>
-      c.role === '1线员工' &&
-      x.p.id === window.PFIdentity?.employeeId() &&
+      ownAppeal(c, x) &&
       r.state === '已发布' &&
-      active(c, 'appeal') &&
-      !r.appeals.some((a) => a.state === '待处理');
+      active(c, 'appeal');
     if (!mine(x.r)) return;
     let evidence;
     form(
@@ -697,25 +792,27 @@
       '提交本人绩效申诉',
       field(
         '涉及项目',
-        select(
-          'item',
-          x.pl.metrics.map((m) => m.name),
-        ),
+        `<select name="item">${appealItems(x).map(m => `<option value="${e(m.id)}">${e(m.name)}</option>`).join('')}</select>`,
       ) +
-        field('异议及依据', memo('why')) + evidenceSlot +
+        '<p class="pa-note" data-appeal-route></p>' + field('异议及依据', memo('why')) + evidenceSlot +
         note('业务值异议由经办人登记 VHOME 更正；确认回传前原业务值保持不变。'),
       '提交申诉',
       async (f, dialog) => {
         if (!mine(x.r) || !f.why.trim()) return '请核对状态及申诉依据';
-        if (!x.pl.metrics.some(m => m.name === f.item)) return '请选择本月方案中的绩效项目。';
+        const metric = appealItems(x).find(m => m.id === f.item);
+        if (!metric) return '请选择本月方案中的绩效项目。';
         const attachments = await evidence.save();
         try {
           if (!dialog.isConnected) throw Error('已关闭申诉表单。');
           await c.commitAppeal(x.key, latest => {
             if (!dialog.isConnected || !mine(latest)) throw Error('当前状态已变化或已有待处理的申诉，请核对后重试。');
             const at = now();
-            latest.appeals.unshift({ item: f.item, why: f.why.trim(), attachments, at, state: '待处理' });
-            latest.log.unshift({ at, role: c.role, text: '员工提交申诉：' + f.item });
+            if (latest.appeals.some(a => appealOpen(a) && appealMetric(x, a)?.id === metric.id))
+              throw Error('该指标已有办理中的申诉，请查看处理进度。');
+            const a = { openedAt: new Date().toISOString(), metricId: metric.id, item: metric.name, why: f.why.trim(), attachments, at };
+            a.state = appealOwner(x, a) ? '待审核' : '待明确审批人';
+            latest.appeals.unshift(a);
+            latest.log.unshift({ at, role: c.role, text: '员工提交申诉：' + metric.name + ' · ' + appealRoute(x, a) });
           });
         } catch (error) {
           await evidence.rollback();
@@ -727,35 +824,95 @@
           c.refresh();
         }
       },
-      dialog => { evidence = window.PerfAppealEvidence.edit(dialog.querySelector('[data-pr-evidence]')); },
+      dialog => {
+        evidence = window.PerfAppealEvidence.edit(dialog.querySelector('[data-pr-evidence]'));
+        const select = dialog.querySelector('[name=item]'), label = dialog.querySelector('[data-appeal-route]');
+        const update = () => { label.textContent = appealOwner(x, { metricId: select.value })
+          ? '由后台业务部门审核，申诉通过后由该部门调整。'
+          : '本项为店长自主评价。可提交并查看申诉记录，审批人待业务明确。'; };
+        select.onchange = update;
+        update();
+      },
     );
   }
   function answer(c, x, i) {
     const a = x.r.appeals[i];
-    if (!a || a.state !== '待处理' || c.role !== owner(x.p) || !active(c, 'appealReview')) return;
-    form(
-      c,
-      '处理绩效申诉',
-      note(a.item + '：' + a.why) + evidenceSlot +
-        field('处理方式', select('kind', ['说明并反馈', '退回重新核对'])) +
-        field('处理意见', memo('why')),
-      '保存并反馈',
-      (f) => {
-        if (a.state !== '待处理' || !active(c, 'appealReview') || !f.why.trim()) return '请填写处理意见';
-        a.state = '已反馈';
-        a.reply = f.why.trim();
+    const available = () => a && appealState(x, a) === '待审核' && canReviewAppeal(c, x, a) && active(c, 'appealReview');
+    if (!available()) return;
+    form(c, '审核绩效申诉', note(x.p.name + ' · ' + a.item + ' · ' + a.why) + evidenceSlot +
+      field('审核结论', '<select name="decision" required><option value="">请选择</option><option>通过</option><option>驳回</option></select>') +
+      field('审核意见', memo('why')), '提交审核结论', f => {
+        if (!available() || !['通过', '驳回'].includes(f.decision) || !f.why.trim()) return '请核对审核结论和意见。';
+        a.state = f.decision === '通过' ? '已通过待调整' : '已驳回';
+        a.reviewedAt = new Date().toISOString();
         a.by = c.role;
         a.done = now();
-        if (f.kind === '退回重新核对') {
-          x.r.state = '待月结';
-          delete x.r.calculationSnapshot;
-          delete x.r.confirmed;
-          delete x.r.published;
+        a.reply = f.why.trim();
+        save(c, x, a.item + '申诉审核' + f.decision + '：' + a.reply);
+      }, dialog => showEvidence(dialog.querySelector('[data-pr-evidence]'), a));
+  }
+  function correctionReceipts(x, m) {
+    const options = m.fixedMetric || m.actualKey || usesRule(m) ? [] :
+      x.r.changes.filter(change => change.metric === m.id && change.state === '已同步');
+    const store = window.PerfRuleStore || window.PerfFixedFacts;
+    const rule = m.ruleRecord || store?.metricVersion?.(m.id, x.period, x.p);
+    const fields = new Set([m.actualKey, m.targetKey, m.protection?.anchor, ...(m.inputs || []).map(v => v.key),
+      ...(rule?.rule?.fields || []).map(v => v.key)].filter(Boolean));
+    const dictionary = new Map((store?.fields() || []).map(f => [f.key, f]));
+    for (const key of fields) {
+      let source = dictionary.get(key);
+      const seen = new Set();
+      while (source?.bindingKey && !seen.has(source.key)) {
+        seen.add(source.key);
+        source = dictionary.get(source.bindingKey);
+      }
+      if (!source || source.bindingKey) continue;
+      const fact = store.facts().find(v => v.period === x.period && v.subject === store.subject(source, x.p) && v.fieldKey === source.key);
+      for (const z of fact?.changes || []) if (z.status === '已回传') options.push({ ref: z.ref, batch: z.returnRef, returnedAt: z.returnedAt });
+    }
+    return options.filter(z => z.ref && z.batch && !x.r.appeals.some(a => a.sourceRef === z.ref && appealMetric(x, a)?.id === m.id));
+  }
+  function adjustAppeal(c, x, i) {
+    const a = x.r.appeals[i], m = a && appealMetric(x, a);
+    const available = () => m && a.state === '已通过待调整' && canReviewAppeal(c, x, a) && x.r.state !== '已归档';
+    if (!available()) return;
+    const prev = x.r.manual[m.id];
+    const scored = m.category === behavior;
+    const conditional = m.category === penalty || (m.category === floor && !m.protection);
+    const source = !scored && !conditional;
+    const receipts = () => correctionReceipts(x, m).filter(z => !a.openedAt || (z.returnedAt && z.returnedAt >= a.openedAt));
+    const options = source ? receipts() : [];
+    const canApply = m.category !== penalty || x.p.scope !== '一线（1+N）' || (prev?.apply && prev.by === '1+N总经理' && talkFor(x, m));
+    const control = scored ? field('调整后评价分', `<input name="score" type="number" step="any" min="${e(m.manualScore?.min)}" max="${e(m.manualScore?.max)}" required>`) :
+      conditional ? field('调整后是否适用', `<select name="apply" required><option value="">请选择</option><option value="no">不适用</option>${canApply ? '<option value="yes">适用</option>' : ''}</select>`) :
+      field('已回传的更正记录', `<select name="ref" required><option value="">请选择</option>${options.map(z => `<option value="${e(z.ref)}">${e(z.ref)} · ${e(z.batch)}</option>`).join('')}</select>`);
+    form(c, '办理申诉调整', note(x.p.name + ' · ' + a.item + ' · 审核意见：' + a.reply) +
+      (source ? note('请在「绩效过程跟踪」登记 VHOME 更正。大数据回传后，选择对应的单号和批次重新计算。') : '') +
+      control + field('调整依据', memo('why')), '保存调整并重新核算', f => {
+        if (!available() || !f.why.trim()) return '请核对申诉状态并填写调整依据。';
+        if (source) {
+          const receipt = receipts().find(z => z.ref === f.ref);
+          if (!receipt) return '请先核对本项业务值的大数据更正回传。';
+          a.sourceRef = receipt.ref;
+          a.batch = receipt.batch;
+        } else {
+          if (scored && (!finite(f.score) || !finite(m.manualScore?.min) || !finite(m.manualScore?.max) || +f.score < +m.manualScore.min || +f.score > +m.manualScore.max)) return '调整分值超出本项评价范围。';
+          if (conditional && (!['no','yes'].includes(f.apply) || (f.apply === 'yes' && !canApply))) return '请核对本项确认记录。';
+          a.before = scored ? prev?.score : prev?.apply;
+          a.after = scored ? +f.score : f.apply === 'yes';
+          if (a.before === a.after) return '调整值与原值相同。';
+          x.r.manual[m.id] = { ...prev, ...(scored ? { score: a.after } : { apply: a.after }), adjustedBy: c.role, adjustedAt: now(), adjustment: f.why.trim() };
         }
-        save(c, x, '申诉处理：' + f.kind + '；' + a.reply);
-      },
-      dialog => showEvidence(dialog.querySelector('[data-pr-evidence]'), a),
-    );
+        a.state = '已调整';
+        a.adjustment = f.why.trim();
+        a.adjustedBy = c.role;
+        a.adjustedAt = now();
+        x.r.state = '待月结';
+        delete x.r.calculationSnapshot;
+        delete x.r.published;
+        delete x.r.confirmed;
+        save(c, x, a.item + '申诉调整完成，待 HRBP 核对并重新发布：' + a.adjustment);
+      });
   }
   const timeline = (x) =>
     x.r.log.length
@@ -813,8 +970,8 @@
           ? '<details><summary>查看取值依据</summary>' +
             table(['输入字段', '来源', '取值'], fixedReading.inputs.map(f => [
               e(f.label), e(f.source), e(f.value == null ? '待回传' : f.value + (f.unit === '日期' ? '' : ' ' + f.unit)),
-            ])) + note([fixedReading.substitution, fixedReading.reason, x.r.manual[m.id]?.why, x.r.manual[m.id]?.by].filter(Boolean).join(' · ')) + '</details>'
-          : e(m.protection ? '按起算日期自动判断' : x.r.manual[m.id] ? [x.r.manual[m.id].why, x.r.manual[m.id].by].filter(Boolean).join(' · ') : '—'),
+            ])) + note([fixedReading.substitution, fixedReading.reason, manualEvidence(x,m)].filter(Boolean).join(' · ')) + '</details>'
+          : e(m.protection ? '按起算日期自动判断' : manualEvidence(x,m) || '—'),
         ...(withFix
           ? [
               m.category === base &&
@@ -888,7 +1045,7 @@
       own = c.role === '1线员工' || c.role === '小区',
       show = !own || ['已发布', '已归档'].includes(s),
       manage = mode === 'results' && c.role === '后台HRBP';
-    const evidenceVisible = canReadAppealEvidence(c, x);
+    const evidenceVisible = x.r.appeals.some(a => canReadAppealEvidence(c, x, a));
     let content = note(`${c.month} · ${x.p.org} · ${x.p.job} · ${x.pl.title}`);
     if (show) {
       content +=
@@ -927,18 +1084,17 @@
       content +=
         '<h3>申诉与反馈</h3>' +
         table(
-          ['绩效项目', '申诉依据', ...(evidenceVisible ? ['证明凭证'] : []), '状态', '处理意见', '操作'],
+          ['绩效项目', '申诉依据', ...(evidenceVisible ? ['证明凭证'] : []), '办理部门', '状态', '审核意见与调整记录', '操作'],
           x.r.appeals.map((z, i) => [
             e(z.item),
             e(z.why),
-            ...(evidenceVisible ? [`<div data-pr-appeal-files="${i}"></div>`] : []),
-            e(z.state),
-            e(z.reply || '—'),
-            !own && c.role === owner(x.p) && z.state === '待处理'
-              ? btn('answer', i, '处理申诉', !active(c, 'appealReview'))
-              : '—',
+            ...(evidenceVisible ? [canReadAppealEvidence(c, x, z) ? `<div data-pr-appeal-files="${i}"></div>` : '—'] : []),
+            e(appealRoute(x, z)), tag(appealState(x, z)), e(appealFeedback(z)),
+            canReviewAppeal(c, x, z) && appealState(x, z) === '待审核' ? btn('answer', i, '审核申诉', !active(c, 'appealReview')) :
+              canReviewAppeal(c, x, z) && z.state === '已通过待调整' ? btn('adjust', i, '办理调整') : '—',
           ]),
         );
+    if (own && s === '已发布') content += btn('own-appeal', '', '提交申诉', !active(c, 'appeal'));
     if (show && !own) content += '<h3>操作记录</h3>' + timeline(x);
     if (manage && s !== '已归档') {
       const k = Object.keys(stages).find((k) => stages[k][0] === s);
@@ -970,6 +1126,8 @@
       bind('receipt', (i) => receipt(c, id, +i));
       bind('step', (k) => stageAction(c, x, k));
       bind('answer', (i) => answer(c, x, +i));
+      bind('adjust', (i) => adjustAppeal(c, x, +i));
+      bind('own-appeal', () => appeal(c, x));
     });
   }
   function bindDetails(c, mode) {
@@ -1043,14 +1201,14 @@
       const [id, i] = JSON.parse(el.dataset.prHandle);
       manual(c, id, i);
     });
-    const hs = ['考核对象', c.role === '区域总' ? '所属小区' : '组织', '项目', '类别', '确认人', '确认结果', '状态'],
+    const hs = ['考核对象', c.role === '区域总' ? '所属小区' : '组织', '项目', '权重', '确认人', '确认结果', '状态'],
       data = f.data.map((x) => {
-        const t = x.r.manual[x.m.id];
+        const t = completed(x,x.m);
         return [
           x.p.name,
           c.role === '区域总' ? x.p.district : x.p.store || x.p.org,
           x.m.name,
-          x.m.category,
+          x.m.category === behavior ? fmt(x.m.weight) + '%' : '不计权重',
           taskOwner(x.p, x.m) || assignPending,
           !t ? '—' : x.m.category === behavior ? fmt(t.score) + ' 分' : t.apply ? '适用' : '不适用',
           taskStatus(x),
@@ -1060,18 +1218,23 @@
       f.box +
       card(
         '综合评价与扣罚',
-        note((c.role === '区域总' ? '办理所辖小区受评人的综合评价与扣罚。' : '门店一线由后台业务老师确认，小区受评人由所属区域总确认。区域人员归属不明时，办理人待核对。') + '评价窗口：' + c.windowText('evaluation')) +
+        note(({
+          '区域总':'评定所辖小区区域中台员工的综合评价（20%）。',
+          '1+N店长':'评定本店员工的综合评价（20%）。拟扣罚时，先与员工完成绩效谈话并登记双方确认的结果。',
+          '1+N总经理':'核对本店扣罚事项。执行扣罚前须有店长与员工双方确认的谈话记录。',
+          '后台业务老师':'确认区域中台扣罚事项。员工的指标申诉可在「绩效结果管理」办理。',
+        }[c.role] || '门店综合评价由店长评分，区域中台综合评价由所属大区评分。门店扣罚由1+N总经理确认，区域中台扣罚由后台业务部门确认。') + ' 办理时间：' + c.windowText('evaluation')) +
           table(
             [...hs, '操作'],
             data.map((row, i) => {
               const x = f.data[i];
               return [
                 ...row.map(e),
-                canTask(c, x, x.m) && !locked(x)
+                taskAction(c,x,x.m)
                   ? btn(
                       'handle',
                       JSON.stringify([x.p.id, x.i]),
-                      x.r.manual[x.m.id] ? '修改确认' : '办理',
+                      taskAction(c,x,x.m),
                       !active(c, 'evaluation'),
                     )
                   : '—',
@@ -1081,6 +1244,25 @@
         exports(c, '综合评价与扣罚', hs, data),
       )
     );
+  }
+  function appealsInbox(c, list) {
+    if (c.role !== '后台业务老师') return '';
+    const rows = list.flatMap(x => x.r.appeals.map((a, i) => ({ x, a, i })))
+      .filter(({ x, a }) => canReviewAppeal(c, x, a) && appealOpen(a));
+    c.on('[data-pr-inbox]', 'click', (_, el) => {
+      const { x, a, i } = rows[Number(el.dataset.prInbox)];
+      if (a.state === '已通过待调整') adjustAppeal(c, x, i);
+      else answer(c, x, i);
+    });
+    return card('待办申诉', table(['员工', '组织', '考核项目', '状态', '操作'], rows.map(({ x, a }, n) => [
+      e(x.p.name), e(x.p.store || x.p.district || x.p.org), e(a.item), tag(appealState(x, a)),
+      btn('inbox', n, a.state === '已通过待调整' ? '办理调整' : '审核申诉', a.state !== '已通过待调整' && !active(c, 'appealReview')),
+    ]), '本月暂无待审核或待调整的申诉'));
+  }
+  function appealFeedback(a) {
+    const display = v => v == null ? '未记录' : typeof v === 'boolean' ? (v ? '适用' : '不适用') : v + ' 分';
+    const change = Object.hasOwn(a, 'after') ? display(a.before) + ' → ' + display(a.after) : '';
+    return [a.reply, change, a.adjustment, a.sourceRef, a.batch].filter(Boolean).join(' · ') || '—';
   }
   function results(c) {
     const personal = c.role === '小区';
@@ -1101,11 +1283,10 @@
     c.on('[data-pr-org]', 'click', (_, el) => {
       const g = gs[+el.dataset.prOrg];
       if (!g) return;
-      const regional = g.scope === '区域中台';
       c.modal(
         '人员结果 · ' + g.title,
         table(
-          ['姓名', '岗位', '绩效系数', '扣罚金额（元）', '办理状态', ...(regional ? ['员工确认'] : []), '操作'],
+          ['姓名', '岗位', '绩效系数', '扣罚金额（元）', '办理状态', '操作'],
           g.xs.map((x) => {
             const a = calc(x);
             return [
@@ -1114,7 +1295,6 @@
               fmt(a.value),
               fmt(a.amount),
               e(x.r.state),
-              ...(regional ? [e(x.r.confirmed ? '已确认' : '—')] : []),
               btn('person', x.p.id, '查看明细'),
             ];
           }),
@@ -1185,7 +1365,7 @@
       );
     }
     return (
-      f.box +
+      f.box + appealsInbox(c, f.data) +
       card(
         districtView ? '所辖小区绩效结果' : '区域及门店绩效结果',
         note('系数区间和扣罚合计仅统计已核对、已发布或已归档人员。') +
@@ -1230,19 +1410,15 @@
           pl.metrics.map(m => [e(m.name), e(m.category), [base, behavior].includes(m.category) ? fmt(m.weight) + '%' : '—']),
         ) + window.PerfPlans.commissionBody(pl),
     ) + notifications;
-    if (c.role === '小区') return plan + card(
-      '我的绩效结果',
-      show ? '<a href="#performance/results">查看本人绩效结果</a>' : note('本期绩效结果尚未发布。'),
-    );
     c.on('[data-pr-appeal]', 'click', () => appeal(c, x));
     c.on('[data-pr-appeal-history]', 'click', (_, el) => {
       const current = byId(c, personId);
-      if (!canReadAppealEvidence(c, current)) return;
+      if (!current || !ownAppeal(c, current)) return;
       const a = current.r.appeals[Number(el.dataset.prAppealHistory)];
       if (!a) return;
-      c.modal('申诉记录 · ' + a.item, note(a.at + ' · ' + a.state) +
+      c.modal('申诉记录 · ' + a.item, note(a.at + ' · ' + appealState(current, a) + ' · ' + appealRoute(current, a)) +
         '<h3>异议及依据</h3>' + note(a.why) + evidenceSlot +
-        '<h3>处理反馈</h3>' + note(a.reply || '待处理'),
+        '<h3>处理反馈</h3>' + note(appealFeedback(a)),
         dialog => showEvidence(dialog.querySelector('[data-pr-evidence]'), a));
     });
     bindDetails(c, 'mine');
@@ -1252,15 +1428,15 @@
         show
           ? `<div class="pa-stats"><div class="pa-stat"><strong>${fmt(calc(x).value)}</strong><span>最终绩效系数</span></div><div class="pa-stat"><strong>${fmt(calc(x).amount)}</strong><span>扣罚金额（元）</span></div></div>` +
               note(r.state === '已发布' ? '有异议可在申诉期内提交，无异议无需操作。' : '本期结果已归档，可查看绩效明细。') +
-              `<div class="pa-actions">${btn('detail', x.p.id, '查看绩效明细')}${r.state === '已发布' ? btn('appeal', '', '提交申诉', !active(c, 'appeal') || r.appeals.some((z) => z.state === '待处理')) : ''}</div>`
+              `<div class="pa-actions">${btn('detail', x.p.id, '查看绩效明细')}${r.state === '已发布' ? btn('appeal', '', '提交申诉', !active(c, 'appeal')) : ''}</div>`
           : note('本期绩效结果尚未发布。'),
       ) +
       (r.appeals.length
         ? card(
             '我的申诉记录',
             table(
-              ['申诉项目', '状态', '处理反馈', '操作'],
-              r.appeals.map((z, i) => [e(z.item), tag(z.state), e(z.reply || '待处理'),
+              ['申诉项目', '办理部门', '状态', '处理反馈', '操作'],
+              r.appeals.map((z, i) => [e(z.item), e(appealRoute(x, z)), tag(appealState(x, z)), e(appealFeedback(z)),
                 btn('appeal-history', i, '查看申诉记录')]),
             ),
           )
@@ -1276,7 +1452,7 @@
           (n, x) =>
             n +
             [...x.pl.metrics, ...(calc(x).rules || []).map((z) => z.task).filter(Boolean)].filter(
-              (m) => canTask(c, x, m) && !x.r.manual[m.id],
+              (m) => taskAction(c,x,m) && !completed(x,m),
             ).length,
           0,
         ),

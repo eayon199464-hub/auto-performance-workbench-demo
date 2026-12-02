@@ -1,10 +1,10 @@
 /* Server-backed configuration on the local review service, persistent browser data in the standalone page. */
 (() => {
   'use strict';
-  if (window.PerfMetricMode?.fixed) return;
+  const fixed = window.PerfMetricMode?.fixed;
   const model = window.PerfRuleModel,
-    storageKey = 'performance.rule-config.v1';
-  const endpoint = document.querySelector('meta[name="performance-rule-service"]')?.content;
+    storageKey = fixed ? 'performance.fixed-facts.v1' : 'performance.rule-config.v1';
+  const endpoint = !fixed && document.querySelector('meta[name="performance-rule-service"]')?.content;
   const catalog = () => window.SalesRuleCatalog?.fields || [];
   let state = model.state(),
     ctx = null,
@@ -162,24 +162,26 @@
       publish,
     });
   }
+  const facts = {
+    connect(c) { ctx = c; },
+    fields: () => model.fields(state, catalog()),
+    facts: () => state.facts.slice(),
+    saveFact: (f) => save('facts', f),
+    subject: model.subject,
+    values: (period, p) => model.values(state, period, p, catalog()),
+  };
+  if (fixed) { window.PerfFixedFacts = facts; return; }
   window.PerfRuleStore = {
-    connect(c) {
-      ctx = c;
-      syncMetrics(c.db);
-    },
+    ...facts,
+    connect(c) { ctx = c; syncMetrics(c.db); },
     mode: () => (endpoint ? '规则数据库' : '本机浏览器'),
     ready: () => ready,
     error: () => error,
     reload,
-    fields: () => model.fields(state, catalog()),
     versions: () => state.versions.slice(),
-    facts: () => state.facts.slice(),
     registerMetric: (m) => pendingMetrics.set(m.id, clone(m)),
     saveField: (f) => save('fields', f),
     saveRule,
-    saveFact: (f) => save('facts', f),
-    subject: model.subject,
-    values: (period, p) => model.values(state, period, p, catalog()),
     globalVersions: (period, p) =>
       model
         .active(state, period, p)

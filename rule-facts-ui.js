@@ -1,8 +1,7 @@
 /* Rule facts are shared at the source field's grain. Published results retain their own evidence. */
 (() => {
   'use strict';
-  if (window.PerfMetricMode?.fixed) return;
-  const api = () => window.PerfRuleStore,
+  const api = () => window.PerfRuleStore || window.PerfFixedFacts,
     h = (v) =>
       String(v ?? '').replace(
         /[&<>"']/g,
@@ -57,7 +56,8 @@
               ['reject', '登记模拟驳回回执'],
             ]
           : [['return', '模拟大数据回传']];
-    if (fact) return [['request', '登记 VHOME 更正', !c.isOpen('correction')]];
+    if (fact && ['后台HRBP','后台业务老师','区域总','1+N店长'].includes(c.role)) return [['request', '登记 VHOME 更正', !c.isOpen('correction')]];
+    if (!fact && hr && row.value != null) return [['initial', '模拟登记现有回传', !c.isOpen('data')]];
     return [];
   }
   function panel(c, x, mode, rules) {
@@ -173,7 +173,7 @@
         const lockedRef = r.change?.ref || '';
         c.modal(
           match()[1],
-          `<form><p class="pa-note">${h(r.f.label)} · ${h(r.subject)} · ${h(c.month)}。${phase === 'request' ? '收到 VHOME 通过回执和一致的大数据回传后才更新。' : '此操作仅记录演示数据。'}</p><div class="pa-form-grid">${phase === 'request' ? `<label>申请更正值${control(r.f)}</label>` : phase === 'return' ? `<label>模拟回传值<output>${h(view(r.change.value))}</output></label>` : ''}<label>VHOME 单号<input required name="ref" maxlength="100" ${lockedRef ? 'readonly' : ''} value="${h(lockedRef)}"></label>${['approve', 'reject', 'return'].includes(phase) ? `<label>${phase === 'return' ? '回传批次' : 'VHOME 回执编号'}<input required maxlength="100" name="receipt"></label>` : ''}</div><p role="alert"></p><footer class="pa-actions"><button type="button" data-back>取消</button><button type="submit" class="pa-primary">确认登记</button></footer></form>`,
+          `<form><p class="pa-note">${h(r.f.label)} · ${h(r.subject)} · ${h(c.month)}。${phase === 'request' ? '收到 VHOME 通过回执和一致的大数据回传后才更新。' : '此操作仅记录演示数据。'}</p><div class="pa-form-grid">${phase === 'request' ? `<label>申请更正值${control(r.f)}</label>` : phase === 'return' ? `<label>模拟回传值<output>${h(view(r.change.value))}</output></label>` : ''}<label>${phase === 'initial' ? '原值回传批次' : 'VHOME 单号'}<input required name="ref" maxlength="100" ${lockedRef ? 'readonly' : ''} value="${h(lockedRef)}"></label>${['approve', 'reject', 'return'].includes(phase) ? `<label>${phase === 'return' ? '回传批次' : 'VHOME 回执编号'}<input required maxlength="100" name="receipt"></label>` : ''}</div><p role="alert"></p><footer class="pa-actions"><button type="button" data-back>取消</button><button type="submit" class="pa-primary">确认登记</button></footer></form>`,
           (dlg) => {
             dlg.querySelector('[data-back]').onclick = back;
             dlg.querySelector('form').onsubmit = async (ev) => {
@@ -191,7 +191,7 @@
                   subject: r.subject,
                   phase,
                   ref: data.ref.trim(),
-                  value: phase === 'return' ? r.change.value : data.value,
+                  value: phase === 'return' ? r.change.value : phase === 'initial' ? r.value : data.value,
                   sourceRef: data.receipt?.trim() || data.ref.trim(),
                 });
                 if (phase === 'return') reopen(c, r);
@@ -219,8 +219,8 @@
       [
         ...x.pl.metrics
           .filter((m) => m.customRule || m.ruleRecord)
-          .map((m) => m.ruleRecord || api().metricVersion(m.id, x.period, x.p)),
-        ...api().globalVersions(x.period, x.p),
+          .map((m) => m.ruleRecord || api().metricVersion?.(m.id, x.period, x.p)),
+        ...(api().globalVersions?.(x.period, x.p) || []),
       ]
         .filter(Boolean)
         .map((v) => ({ fields: v.rule.fields.map((field) => ({ field })) }))
@@ -232,6 +232,7 @@
                 .filter(Boolean)
                 .map((key) => ({ field: { key } })),
             })),
+          x.pl.metrics.filter(m => m.fixedMetric).map(m => ({ fields: (m.inputs || []).map(field => ({ field })) })),
           x.pl.metrics
             .filter((m) => m.category === '保护机制' && m.protection)
             .map((m) => ({ fields: [{ field: { key: m.protection.anchor } }] })),

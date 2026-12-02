@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const pages = (window.PerfAdminPages ||= {});
-  const roles = ['后台HRBP', '后台业务老师', '区域总', '1+N店长', '小区', '1线员工'];
+  const roles = ['后台HRBP', '后台业务老师', '区域总', '1+N店长', '1+N总经理', '小区', '1线员工'];
   const menus = {
     home: '工作台',
     library: '指标库',
@@ -17,7 +17,8 @@
     后台HRBP: ['home', 'library', 'plans', 'tracking', 'tasks', 'results', 'calendar'],
     后台业务老师: ['home', 'tracking', 'tasks', 'results'],
     区域总: ['home', 'plans', 'tracking', 'tasks', 'results'],
-    '1+N店长': ['home', 'plans', 'tracking', 'results'],
+    '1+N店长': ['home', 'plans', 'tracking', 'tasks', 'results'],
+    '1+N总经理': ['home', 'tasks'],
     小区: ['home', 'mine', 'plans', 'tracking', 'results'],
     '1线员工': ['home', 'mine'],
   };
@@ -30,6 +31,7 @@
     '交付服务总监 · 许澄': '1线员工',
     区域总: '区域总',
     '1+N店长': '1+N店长',
+    '1+N总经理': '1+N总经理',
     小区: '小区',
   };
   const aliases = {
@@ -49,7 +51,6 @@
     evaluation: '综合评价与扣罚确认',
     appeal: '员工申诉',
     appealReview: '申诉处理',
-    resultConfirm: '区域绩效员工确认结果',
     correction: 'VHOME 更正申请',
     settlement: '月结核对',
     publish: '结果发布',
@@ -194,7 +195,8 @@
       case '区域总':
         return isDistrictSubject(person) && person.org === scopeNames['区域总'];
       case '1+N店长':
-        return person.store === scopeNames['1+N店长'];
+      case '1+N总经理':
+        return person.scope === '一线（1+N）' && person.store === scopeNames[session.role];
       case '小区':
       case '1线员工':
         return Boolean(person.id) && person.id === window.PFIdentity?.employeeId();
@@ -389,11 +391,12 @@
     后台业务老师: '总部 · 业务管理',
     区域总: '华东大区',
     '1+N店长': '华东大区 · 示范一店',
+    '1+N总经理': '华东大区 · 示范一店',
     小区: '仅本人',
     '1线员工': '仅本人',
   };
   const homeModes = {roleHref:'#home', allHref:'#home?preview=all'};
-  const demoRoles = {hrbp:'后台HRBP', business:'后台业务老师', employee:'1线员工', region:'区域总'};
+  const demoRoles = {hrbp:'后台HRBP', business:'后台业务老师', employee:'1线员工', region:'区域总', store:'1+N店长', gm:'1+N总经理'};
   const commissionCatalogueHref = '#performance/library?category=' + encodeURIComponent('提成');
   function demoLink(link, slug, month) {
     const [path, query] = link.href.slice(1).split('?');
@@ -406,6 +409,9 @@
     const performanceRoles = {library:'hrbp',plans:'hrbp',tracking:'region',tasks:'business',results:'hrbp',calendar:'hrbp',mine:'employee'};
     const links = Object.entries(performanceRoles).map(([key,role]) =>
       demoLink({name:key === 'library' ? '绩效指标池' : menus[key],href:'#' + pathname(key)},role,month));
+    links.push(demoLink({name:'门店综合评价与绩效谈话',href:'#performance/tasks'},'store',month),
+      demoLink({name:'门店扣罚确认',href:'#performance/tasks'},'gm',month),
+      demoLink({name:'小区人员综合评价',href:'#performance/tasks'},'region',month));
     const main = {id:'performance', title:'绩效管理', links};
     const external = (role,slug) => session.options.workbenchModules(month,role,true).map(module =>
       ({id:module.id,title:module.title,links:module.links.map(link => demoLink(link,slug,month))}));
@@ -433,13 +439,13 @@
     if (ctx.role === '后台HRBP') {
       metrics.unshift({label:'已下发方案', value:eligiblePlans.filter(plan => plan.status === '已下发').length,
         unit:'份', href:perfLink('plans').href});
-    } else if (['后台业务老师', '区域总'].includes(ctx.role)) {
+    } else if (['后台业务老师', '区域总', '1+N店长', '1+N总经理'].includes(ctx.role)) {
       metrics.unshift({label:'待办评价与扣罚', value:work.pendingTasks, unit:'项', href:perfLink('tasks').href});
     } else if (permitted('plans') || personal) {
       metrics.unshift({label:personal ? '本人岗位方案' : '已下发方案', value:eligiblePlans.length,
         unit:'份', href:perfLink(personal ? 'mine' : 'plans').href});
     }
-    const modules = [{id:'performance', title:'绩效管理', links:performanceLinks, metrics},
+    const modules = [{id:'performance', title:'绩效管理', links:performanceLinks, metrics:metrics.filter(item => permitted('results') || item.href !== perfLink('results').href)},
       ...session.options.workbenchModules(ctx.month, ctx.role)];
     if (permitted('library')) {
       const issued = eligiblePlans.filter(plan => plan.status === '已下发');
@@ -553,10 +559,13 @@
         scope: '一线（1+N）', org: '华东大区', district: '华东一区', store: '华东大区 · 示范一店',
       });
     }
-    const visiblePeople = people.filter(visible);
+    const examples = month === '2026-11' && people.some(p => p.id === 'E011') ? window.PerfPlans.workflowExamples() : [];
+    const visiblePeople = people.concat(examples).filter(visible);
     const firstVisit = !db.planMonths?.[month];
     window.PerfPlans.init(db, people, month);
-    if (firstVisit) save();
+    const seededWorkflow = examples.length && window.PerfPlans.seedWorkflow(db, examples, month);
+    people.push(...examples);
+    if (firstVisit || seededWorkflow) save();
     const bindings = [];
     const ctx = {
       db,
@@ -591,6 +600,7 @@
       },
     };
     window.PerfRuleStore?.connect(ctx);
+    window.PerfFixedFacts?.connect(ctx);
     const page = session.view;
     const config = window.PerfRuleStore;
     const waiting =

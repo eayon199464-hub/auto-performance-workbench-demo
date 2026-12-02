@@ -13,7 +13,7 @@
   api.forPerson = (db, month, personId, context) =>
     (db.plans || []).find(
       (p) => p.status === '已下发' && p.month === month &&
-        (context?.role === '区域总' ? scoped(context, p) : p.people)?.some((x) => x.id === personId),
+        (['区域总', '1+N店长', '1+N总经理'].includes(context?.role) ? scoped(context, p) : p.people)?.some((x) => x.id === personId),
     );
   api.versionsForPerson = (db, month, personId) =>
     (db.plans || []).filter((p) => p.month === month && ['已下发', '历史版本'].includes(p.status) &&
@@ -52,6 +52,10 @@
     footer = (t) =>
       `<p class="pa-error" role="alert"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button class="pa-primary" type="submit">${t}</button></footer>`,
     grp = (p) => [p.biz, p.org, p.scope, p.job].join(' / ');
+  const isComprehensive = m => m?.category === C[3] && (
+    ['demo-behavior', 'fixed-manual-evaluation'].includes(m.id) || /综合(?:行为)?评价|店长自主评价/.test(m.name || '')
+  );
+  api.isComprehensive = isComprehensive;
   const ui = { library: { page: 1, filters: {} }, plans: { page: 1, filters: {} }, districtPlans: { page: 1, filters: {} } };
   api.setLibraryCategory = category => {
     ui.library.filters = category ? {category} : {};
@@ -387,6 +391,9 @@
     const ws = p.metrics.filter(weighted);
     if (ws.some((m) => !num(m.weight) || +m.weight <= 0 || +m.weight > 100) || Math.abs(sum(ws) - 100) > 1e-7)
       return '基础绩效与行为评价的权重合计须为 100%，选用项权重须大于 0。';
+    const comprehensive = p.metrics.filter(isComprehensive);
+    if (comprehensive.length && Math.abs(sum(comprehensive) - 20) > 1e-7)
+      return '综合评价占本期绩效的 20%，请核对综合评价的权重。';
     for (const m of p.metrics) {
       const err = checkMetric(m);
       if (err) return m.name + '：' + err;
@@ -574,9 +581,9 @@
         if (!b) continue;
         const active = i++ % 4 !== 2 || rows.some((p) => p.id === 'E011'),
           withBehavior = active && i % 3 === 1;
-        const metrics = [{ ...clone(b), weight: withBehavior ? 85 : 100 }];
+        const metrics = [{ ...clone(b), weight: withBehavior ? 80 : 100 }];
         if (withBehavior)
-          metrics.push({ ...clone(db.metrics.find((x) => x.id === 'demo-behavior')), weight: 15 });
+          metrics.push({ ...clone(db.metrics.find((x) => x.id === 'demo-behavior')), weight: 20 });
         if (i % 3 === 1)
           metrics.push({ ...clone(db.metrics.find((x) => x.id === 'demo-penalty')), weight: 0 });
         db.plans.push({
@@ -619,6 +626,27 @@
       });
     }
   }
+  // Independent demo plans also appear for reviewers who already have saved plan versions.
+  api.workflowExamples = () => [
+    {id:'E121', name:'门店示例员工', biz:'交付', job:'交付体验专家', org:'华东大区', district:'华东一区', store:'华东大区 · 示范一店', scope:'一线（1+N）'},
+    {id:'E122', name:'小区示例员工', biz:'市场', job:'市场区域运营岗', org:'华东大区', district:'华东一区', store:'', performanceOrgLevel:'小区', scope:'区域中台'},
+  ];
+  api.seedWorkflow = (db, people, month) => {
+    let added = false;
+    for (const person of people) {
+      const id = 'review-workflow-' + month + '-' + person.id;
+      if (db.plans.some(plan => plan.id === id || (plan.month === month && plan.people?.some(row => row.id === person.id)))) continue;
+      const basic = fixedMode() ? (person.store ? 'fixed-person-deliveries' : 'fixed-market-leads') : 'demo-base-' + person.biz;
+      const ids = [basic, fixedMode() ? 'fixed-manual-evaluation' : 'demo-behavior', fixedMode() ? 'fixed-demo-penalty' : 'demo-penalty'];
+      const items = ids.map(id => db.metrics.find(m => m.id === id));
+      if (items.some(m => !m)) continue;
+      db.plans.push({id, month, title:person.job + '月度绩效方案', biz:person.biz, org:person.org, scope:person.scope,
+        job:person.job, status:'已下发', version:1, demo:true, createdBy:'后台HRBP', releasedAt:'演示初始下发',
+        people:[recipientSnapshot(person)], metrics:items.map((m,i) => ({...clone(m),weight:[80,20,0][i]}))});
+      added = true;
+    }
+    return added;
+  };
   function filterBox(c, key, fields) {
     const s = ui[key];
     c.on('[data-filter-form]', 'submit', (ev, form) => {
@@ -1155,6 +1183,9 @@
     return (p.people || []).filter(snapshot => {
       const person = roster.get(snapshot.id);
       if (!person) return false;
+      if (['1+N店长', '1+N总经理'].includes(c.role))
+        return p.scope === '一线（1+N）' && p.org === person.org &&
+          (!p.store || p.store === person.store) && c.canSeePerson({...person,...snapshot});
       if (c.role !== '区域总') return true;
       if (p.org !== person.org || p.scope !== '区域中台' || p.store) return false;
       if (p.performanceOrgLevel != null && p.performanceOrgLevel !== '小区') return false;
@@ -1400,7 +1431,7 @@
                   )
                   .join(''),
               )
-            : '<p class="pa-note">请选择基础绩效指标。需要人工评分时，再加入行为评价并填写比例。</p>';
+            : '<p class="pa-note">请选择基础绩效指标。如本期包含综合评价，加入对应指标后分配 20% 权重。</p>';
           q('[data-items]')
             .querySelectorAll('[data-weight]')
             .forEach(
@@ -1431,7 +1462,7 @@
           err('');
           items.push({
             ...clone(m),
-            weight: m.category === C[0] && !items.some(weighted) ? 100 : m.category === C[3] ? '' : 0,
+            weight: m.category === C[0] && !items.some(weighted) ? 100 : isComprehensive(m) ? 20 : m.category === C[3] ? '' : 0,
           });
           draw();
         };
