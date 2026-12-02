@@ -1179,16 +1179,39 @@
     const [actual, target] = m.ruleRecord.rule.branches[0].action.value.args;
     return actual.field === m.actualKey && target.field === m.targetKey;
   }
-  function monthlyReadout(m, people, month, fields) {
-    if (!people.length) return '选择接收人员后显示';
-    if (people.length > 1) return '按接收人员分别取数';
-    const readings = window.PerfMetricBindings.values(month, people[0]);
-    function formatField(key) {
-      const value = readings[key];
-      if (value == null || value === '') return '待回传';
-      return String(value) + (fields.get(key)?.unit || m.readingUnit || '');
+  function planRule(m, fields) {
+    function explain(summary, detail) {
+      return detail ? '<details class="pa-rule-more"><summary>' + e(summary) + '</summary><p>' + e(detail) + '</p></details>' : e(summary);
     }
-    return '目标 ' + formatField(m.targetKey) + '　实际 ' + formatField(m.actualKey);
+    if (hasMonthlyReadings(m)) {
+      const actual = fields.get(m.actualKey)?.label || '本月实绩';
+      const target = fields.get(m.targetKey)?.label || '本月目标';
+      return e(actual + ' ÷ ' + target);
+    }
+    if (m.fixedMetric) return explain(m.formula, m.scoring);
+    if (m.protection) {
+      const p = m.protection;
+      const action = p.action === 'set' ? '采用固定系数' : '享受系数保底';
+      return explain('保护期内' + action + '（' + p.months + '个月）', protectionSummary(m));
+    }
+    if (m.ruleRecord) return e(metricRuleLabel(m));
+    if (m.category === C[3]) {
+      const score = m.manualScore || {};
+      return explain('人工评分（' + (score.min ?? '—') + '–' + (score.max ?? '—') + ' 分）', score.criteria);
+    }
+    if (m.category === C[1] || m.category === C[2]) {
+      if (!num(m.adjustValue)) return e(m.condition || '待完善规则');
+      let effect = '绩效系数最低为 ' + m.adjustValue;
+      if (m.category === C[2]) {
+        effect = /金额|元/.test([m.adjustUnit, m.penaltyUnit, m.unit, m.adjustType].join(' '))
+          ? '扣减 ' + m.adjustValue + ' 元' : '绩效系数扣减 ' + m.adjustValue;
+      }
+      return explain(effect, m.condition);
+    }
+    if (m.algorithm === A[0]) {
+      return m.targetMode === 'fixed' ? e((m.source || '实际值') + ' ÷ ' + m.target) : '请在指标库关联目标和实绩字段';
+    }
+    return explain(m.algorithm || '分档计分', window.PFBands?.summary(m) || m.bands);
   }
   function planBody(c, p) {
     const data = p.metrics
@@ -1273,7 +1296,7 @@
     refreshDraftMetrics();
     c.modal(
       (rev ? '修订' : editing ? '编辑' : '新建') + '岗位方案',
-      `<form>${field('组织 / 层级 / 岗位', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset><legend>方案指标</legend><p class="pa-note">目标值和实际值由大数据按考核月和考核对象提供。</p><div data-items></div><div class="pa-actions" style="justify-content:flex-start;margin:12px 0"><input name="metricSearch" type="search" aria-label="搜索可选指标" placeholder="搜索指标名称"><select name="metric" aria-label="可选指标"></select>${button('add', '加入方案', '')}</div><p class="pa-note" data-total></p></fieldset><div data-commission-picker></div><fieldset><legend>接收人员</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
+      `<form>${field('组织 / 层级 / 岗位', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset class="pa-plan-metrics"><legend>方案指标</legend><div data-items></div><div class="pa-weight-total" data-total></div><div class="pa-actions pa-metric-picker"><input name="metricSearch" type="search" aria-label="搜索可选指标" placeholder="搜索指标名称"><select name="metric" aria-label="可选指标"></select>${button('add', '加入方案', '')}</div><details class="pa-monthly-preview" data-preview hidden><summary>查看目标与实绩</summary><div data-preview-content></div></details></fieldset><div data-commission-picker></div><fieldset><legend>接收人员</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
       (d) => {
         const f = d.querySelector('form'),
           q = (k) => f.querySelector(k),
@@ -1300,16 +1323,54 @@
               table(['选择', '提成指标', '固定公式', '单位', '适用月份'], content) + '</fieldset>'
             : '';
         }
+        const fields = () => new Map(window.PerfMetricBindings.numberFields(c, group().biz).map(field => [field.key, field]));
+        const preview = q('[data-preview]');
+        let previewPersonId = '';
+        function drawPreview() {
+          const metrics = items.filter(hasMonthlyReadings);
+          preview.hidden = !metrics.length;
+          if (preview.hidden || !preview.open) return;
+          const recipients = participants().filter(p => selectedPeople.includes(p.id));
+          const content = q('[data-preview-content]');
+          if (!recipients.length) {
+            content.innerHTML = '<p>勾选接收人员后，可查看该员工当月的数据。</p>';
+            return;
+          }
+          const person = recipients.find(p => p.id === previewPersonId) || recipients[0];
+          previewPersonId = person.id;
+          const readings = window.PerfMetricBindings.values(c.month, person);
+          const known = fields();
+          const hasValue = key => readings[key] != null && readings[key] !== '';
+          const value = (key, m) => hasValue(key)
+            ? e(String(readings[key]) + (known.get(key)?.unit || m.readingUnit || '')) : '—';
+          const received = metrics.some(m => hasValue(m.targetKey) || hasValue(m.actualKey));
+          const incomplete = metrics.some(m => !hasValue(m.targetKey) || !hasValue(m.actualKey));
+          const picker = recipients.length === 1 ? e(person.name + '（' + person.id + '）')
+            : '<select aria-label="查看员工" data-preview-person>' + recipients.map(p => '<option value="' + e(p.id) + '"' +
+              (p.id === person.id ? ' selected' : '') + '>' + e(p.name + '（' + p.id + '）') + '</option>').join('') + '</select>';
+          content.innerHTML = '<div class="pa-reading-context">' + picker + '<span>' + e(c.month.replace('-', '年') + '月') +
+            ' · 大数据提供</span></div>' + (received
+            ? table(['指标', '本月目标', '本月实绩'], metrics.map(m => row([e(m.name), value(m.targetKey, m), value(m.actualKey, m)])).join('')) +
+              (incomplete ? '<small>— 表示数据尚未同步。</small>' : '')
+            : '<p>这位员工本月的目标和实绩尚未同步。</p>');
+          const select = content.querySelector('[data-preview-person]');
+          if (select) select.onchange = () => {
+            previewPersonId = select.value;
+            drawPreview();
+            content.querySelector('[data-preview-person]').focus();
+          };
+        }
+        preview.ontoggle = drawPreview;
         const drawTotal = () => {
-          const b = pct(sum(items.filter((m) => m.category === C[0]))),
-            a = pct(sum(items.filter((m) => m.category === C[3])));
-          q('[data-total]').textContent =
-            `基础绩效 ${b}% ＋ 行为评价 ${a}% ＝ ${pct(b + a)}%（下发须为 100%）`;
+          const total = pct(sum(items.filter(weighted)));
+          const remaining = pct(100 - total);
+          const label = remaining === 0 ? '已分配完成' : remaining > 0 ? '还需分配 ' + remaining + '%' : '需减少 ' + -remaining + '%';
+          const summary = q('[data-total]');
+          summary.hidden = !items.length;
+          summary.innerHTML = '权重合计 <strong>' + total + '%</strong><span>' + label + '</span>';
         };
-        const draw = () => {
+        function drawPicker() {
           const opts = pickable().filter((m) => m.name.includes(f.elements.metricSearch.value.trim()));
-          const recipients = participants().filter(person => selectedPeople.includes(person.id));
-          const fields = new Map(window.PerfMetricBindings.numberFields(c, group().biz).map(field => [field.key, field]));
           q('[name=metric]').innerHTML =
             '<option value="">选择要加入的指标</option>' +
             C.map(
@@ -1319,29 +1380,21 @@
                   .map((m) => `<option value="${e(m.id)}">${e(m.name)}</option>`)
                   .join('')}</optgroup>`,
             ).join('');
+        }
+        const draw = () => {
+          const known = fields();
+          drawPicker();
           q('[data-items]').innerHTML = items.length
             ? table(
-                ['指标名称', '指标分类', '大数据取值 / 计分口径', '权重（%）', '操作'],
+                ['考核指标', '权重', '考核方式', '操作'],
                 items
                   .map((m, i) =>
                     row([
-                      e(m.name),
-                      e(m.category),
-                      hasMonthlyReadings(m) ? e(monthlyReadout(m, recipients, c.month, fields))
-                        : m.fixedMetric ? e(m.formula) : m.protection ? e(protectionSummary(m)) : m.ruleRecord
-                        ? e(metricRuleLabel(m))
-                        : m.category === C[0] && m.algorithm === A[0]
-                          ? (m.targetMode === 'fixed' ? e('计分标准 ' + m.target) : '待绑定大数据字段')
-                          : e(
-                              m.category === C[3]
-                                ? `${m.manualScore?.min ?? '—'} 至 ${m.manualScore?.max ?? '—'} 分`
-                                : m.category === C[0]
-                                  ? m.bands || '待配置'
-                                  : m.condition || '—',
-                            ),
+                      '<strong class="pa-plan-name">' + e(m.name) + '</strong><small class="pa-plan-category">' + e(m.category) + '</small>',
                       weighted(m)
-                        ? `<input data-weight="${i}" type="number" min="0" max="100" step="0.01" style="width:78px" aria-label="${e(m.name)}权重" value="${e(m.weight)}">`
-                        : '不占权重',
+                        ? `<span class="pa-weight-input"><input data-weight="${i}" type="number" min="0" max="100" step="0.01" aria-label="${e(m.name)}权重（%）" value="${e(m.weight)}"><span>%</span></span>`
+                        : '<span class="pa-no-weight">不计权重</span>',
+                      planRule(m, known),
                       button('rm', '移除', 'pa-link', i),
                     ]),
                   )
@@ -1367,6 +1420,7 @@
                 }),
             );
           drawTotal();
+          drawPreview();
         };
         q('[data-add]').onclick = () => {
           const m = pickable().find((m) => m.id === f.elements.metric.value);
@@ -1381,10 +1435,10 @@
           });
           draw();
         };
-        f.elements.metricSearch.oninput = draw;
+        f.elements.metricSearch.oninput = drawPicker;
         q('[data-people]').onchange = () => {
           selectedPeople = Array.from(f.querySelectorAll('[name=recipients]:checked'), el => el.value);
-          draw();
+          drawPreview();
         };
         f.elements.title.oninput = () => {
           isDirty = true;

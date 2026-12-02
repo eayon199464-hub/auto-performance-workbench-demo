@@ -925,3 +925,37 @@
 @media (max-width: 640px) {
   .pa-overlay .pa-form-grid:has(> .pa-appeal-evidence) { grid-template-columns: minmax(0, 1fr); }
 }
+
+.pa-plan-metrics [data-items] .pa-table :is(td, th) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pa-plan-metrics [data-items] th:first-child { width: 27%; }
+.pa-plan-metrics [data-items] th:nth-child(2) { width: 98px; }
+.pa-plan-metrics [data-items] th:last-child { width: 58px; }
+.pa-plan-metrics [data-items] td:last-child { white-space: nowrap; }
+.pa-plan-name { font-weight: 600; }
+.pa-plan-category { display: block; margin-top: 2px; }
+.pa-weight-input { display: inline-flex; gap: 5px; align-items: center; color: var(--pa-sub); }
+.pa-weight-input input { width: 64px; font-variant-numeric: tabular-nums; }
+.pa-no-weight { color: var(--pa-sub); font-size: 12px; white-space: nowrap; }
+.pa-rule-more summary, .pa-monthly-preview summary { cursor: pointer; }
+.pa-rule-more summary::marker { color: var(--pa-sub); font-size: .8em; }
+.pa-rule-more p { margin: 5px 0 0 12px; color: var(--pa-sub); }
+.pa-weight-total { display: flex; align-items: baseline; gap: 7px; padding: 9px 12px; background: #f6f8fc; }
+.pa-weight-total strong { font-variant-numeric: tabular-nums; }
+.pa-weight-total span { margin-left: auto; color: var(--pa-sub); font-size: 12px; }
+.pa-plan-metrics .pa-metric-picker { justify-content: flex-start; margin: 12px 0; }
+.pa-monthly-preview { padding: 10px 0 0; border-top: 1px solid var(--pa-line); }
+.pa-monthly-preview summary { color: var(--pa-blue); font-weight: 550; }
+.pa-reading-context { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 12px 0; }
+.pa-reading-context span, .pa-monthly-preview p { color: var(--pa-sub); }
+.pa-monthly-preview p { margin: 8px 0; }
+.pa-monthly-preview small { display: block; margin: 6px 0 0; }
+@media (max-width: 600px) {
+  .pa-plan-metrics [data-items] th:nth-child(2) { width: 64px; }
+  .pa-plan-metrics [data-items] th:last-child { width: 42px; }
+  .pa-plan-metrics [data-items] .pa-table :is(td, th) { padding: 8px 4px; }
+  .pa-weight-input input { width: 47px; padding-inline: 3px !important; }
+  .pa-plan-metrics .pa-metric-picker { flex-wrap: wrap; }
+}
