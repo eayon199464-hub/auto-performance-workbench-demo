@@ -51,7 +51,9 @@
     input = (name, v = '', extra = '') => `<input name="${name}" value="${e(v)}" ${extra}>`,
     footer = (t) =>
       `<p class="pa-error" role="alert"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button class="pa-primary" type="submit">${t}</button></footer>`,
-    grp = (p) => [p.biz, p.org, p.scope, p.job].join(' / ');
+    businessForJob = p => window.PerfNationalMetrics?.canonicalBiz?.(p.biz, p.scope, p.job) || p.biz,
+    grp = p => [businessForJob(p), p.scope, window.PerfNationalMetrics?.canonicalJob?.(p.job) || p.job].join(' / ');
+  const predecessors = p => p.priorIds || (p.priorId ? [p.priorId] : []);
   const isComprehensive = m => m?.category === C[3] && (
     ['demo-behavior', 'fixed-manual-evaluation'].includes(m.id) || /综合(?:行为)?评价|店长自主评价/.test(m.name || '')
   );
@@ -338,7 +340,21 @@
   }
   api.newCustom = newCustom;
   api.resolveMetric = resolveMetric;
+  function jobMetrics(job) {
+    return window.PerfNationalMetrics.forJob(job.biz, job.scope, job.job);
+  }
+  function isScoreItem(metric) {
+    return ['计算公式', '计分口径'].includes(metric.kind);
+  }
+  function workbookItem(metric, job) {
+    return { ...metric, workbookMetric: true, version: '2026-12-02', category: C[0],
+      biz: job.biz, scope: job.scope, jobs: [job.job], weight: metric.weight ?? '' };
+  }
   function checkMetric(m) {
+    if (m.workbookMetric) {
+      const entry = jobMetrics({biz:m.biz, scope:m.scope, job:m.jobs[0]}).find(x => x.id === m.id);
+      return entry && isScoreItem(entry) && entry.formula === m.formula ? '' : '请核对本岗位当前清单中的公式。';
+    }
     if (isCommission(m)) return '提成按金额单独核算，不能加入绩效计分项。';
     if (fixedMode()) {
       const master = window.PerfFixedPool.get(m.id);
@@ -397,7 +413,8 @@
     for (const m of p.metrics) {
       const err = checkMetric(m);
       if (err) return m.name + '：' + err;
-      if (fixedMode() && !compatible(window.PerfFixedPool.get(m.id), p))
+      if ((m.workbookMetric && !jobMetrics(p).some(entry => entry.id === m.id)) ||
+          (fixedMode() && !m.workbookMetric && !compatible(window.PerfFixedPool.get(m.id), p)))
         return m.name + '不适用于当前业务线、层级或岗位。';
     }
     if (p.commissions?.length) {
@@ -414,7 +431,7 @@
     return '';
   }
   function fixedSnapshots(metrics) {
-    return metrics.map(m => ({...window.PerfFixedPool.snapshot(m.id), weight: m.weight}));
+    return metrics.map(m => m.workbookMetric ? clone(m) : {...window.PerfFixedPool.snapshot(m.id), weight: m.weight});
   }
   api.checkMetric = checkMetric;
   api.normalize = normalize;
@@ -579,19 +596,20 @@
         const x = rows[0],
           b = db.metrics.find((m) => m.id === 'demo-base-' + x.biz);
         if (!b) continue;
-        const active = i++ % 4 !== 2 || rows.some((p) => p.id === 'E011'),
-          withBehavior = active && i % 3 === 1;
+        const workflowExample = rows.some(p => ['E121', 'E122'].includes(p.id));
+        const active = i++ % 4 !== 2 || workflowExample || rows.some((p) => p.id === 'E011'),
+          withBehavior = active && (workflowExample || i % 3 === 1);
         const metrics = [{ ...clone(b), weight: withBehavior ? 80 : 100 }];
         if (withBehavior)
           metrics.push({ ...clone(db.metrics.find((x) => x.id === 'demo-behavior')), weight: 20 });
-        if (i % 3 === 1)
+        if (workflowExample || i % 3 === 1)
           metrics.push({ ...clone(db.metrics.find((x) => x.id === 'demo-penalty')), weight: 0 });
         db.plans.push({
           id: 'demo-' + month + '-' + x.id,
           demo: true,
           title: x.job + '月度绩效方案',
           biz: x.biz,
-          org: x.org,
+          org: '全国',
           scope: x.scope,
           job: x.job,
           month,
@@ -616,12 +634,17 @@
       const person = recipients[0];
       const metric = db.metrics.find(m => m.category === C[0] && m.status === '可选用' && compatible(m, person));
       if (!metric) continue;
-      const issued = recipients.some(p => ['E004', 'E011'].includes(p.id));
+      const workflowExample = recipients.some(p => ['E121','E122'].includes(p.id));
+      const issued = workflowExample || recipients.some(p => ['E004', 'E011'].includes(p.id));
+      const metrics = [{...window.PerfFixedPool.snapshot(metric), weight:workflowExample ? 80 : 100}];
+      if (workflowExample) for (const [id, weight] of [['fixed-manual-evaluation',20],['fixed-demo-penalty',0]]) {
+        metrics.push({...window.PerfFixedPool.snapshot(id), weight});
+      }
       db.plans.push({
         id: 'fixed-plan-' + month + '-' + person.id, title: person.job + '月度绩效方案', month,
-        biz: person.biz, org: person.org, scope: person.scope, job: person.job,
+        biz: person.biz, org: '全国', scope: person.scope, job: person.job,
         status: issued ? '已下发' : '草稿', people: recipients.map(recipientSnapshot),
-        metrics: [{...window.PerfFixedPool.snapshot(metric), weight:100}], version: 1,
+        metrics, version: 1,
         createdBy: '后台HRBP', releasedAt: issued ? '演示初始下发' : '', demo: true,
       });
     }
@@ -640,7 +663,7 @@
       const ids = [basic, fixedMode() ? 'fixed-manual-evaluation' : 'demo-behavior', fixedMode() ? 'fixed-demo-penalty' : 'demo-penalty'];
       const items = ids.map(id => db.metrics.find(m => m.id === id));
       if (items.some(m => !m)) continue;
-      db.plans.push({id, month, title:person.job + '月度绩效方案', biz:person.biz, org:person.org, scope:person.scope,
+      db.plans.push({id, month, title:person.job + '月度绩效方案', biz:person.biz, org:'全国', scope:person.scope,
         job:person.job, status:'已下发', version:1, demo:true, createdBy:'后台HRBP', releasedAt:'演示初始下发',
         people:[recipientSnapshot(person)], metrics:items.map((m,i) => ({...clone(m),weight:[80,20,0][i]}))});
       added = true;
@@ -682,7 +705,7 @@
           (key === 'name'
             ? String(m.name || m.title).includes(v)
             : key === 'job'
-              ? !m.jobs?.length || m.jobs.includes(v)
+              ? (m.job ? m.job === v : !m.jobs?.length || m.jobs.includes(v))
               : key === 'district' ? m.districts?.includes(v) : m[key] === v),
       ),
     );
@@ -1183,11 +1206,12 @@
     return (p.people || []).filter(snapshot => {
       const person = roster.get(snapshot.id);
       if (!person) return false;
-      if (['1+N店长', '1+N总经理'].includes(c.role))
-        return p.scope === '一线（1+N）' && p.org === person.org &&
+      const matchesRegion = !p.org || p.org === '全国' || p.org === person.org;
+      if (c.role === '1+N店长')
+        return p.scope === '一线（1+N）' && matchesRegion &&
           (!p.store || p.store === person.store) && c.canSeePerson({...person,...snapshot});
       if (c.role !== '区域总') return true;
-      if (p.org !== person.org || p.scope !== '区域中台' || p.store) return false;
+      if (!matchesRegion || p.scope !== '区域中台' || p.store) return false;
       if (p.performanceOrgLevel != null && p.performanceOrgLevel !== '小区') return false;
       if ((p.district != null && !districts.has(p.district)) ||
           (snapshot.district != null && !districts.has(snapshot.district))) return false;
@@ -1214,6 +1238,7 @@
     function explain(summary, detail) {
       return detail ? '<details class="pa-rule-more"><summary>' + e(summary) + '</summary><p>' + e(detail) + '</p></details>' : e(summary);
     }
+    if (m.workbookMetric) return e(m.formula);
     if (hasMonthlyReadings(m)) {
       const actual = fields.get(m.actualKey)?.label || '本月实绩';
       const target = fields.get(m.targetKey)?.label || '本月目标';
@@ -1244,6 +1269,10 @@
     }
     return explain(m.algorithm || '分档计分', window.PFBands?.summary(m) || m.bands);
   }
+  function referenceTable(metrics) {
+    return metrics.length ? '<details class="pa-source-notes"><summary>查看岗位汇总公式及其他口径（' + metrics.length + '）</summary>' +
+      table(['项目', '清单口径'], metrics.map(m => row([e(m.name), e(m.formula)])).join('')) + '</details>' : '';
+  }
   function planBody(c, p) {
     const data = p.metrics
       .map((m) =>
@@ -1252,7 +1281,7 @@
           e(m.category),
           weighted(m) ? e(m.weight) + '%' : '—',
           e(
-            m.fixedMetric ? [m.formula, m.scoring].filter(Boolean).join('；') : m.protection ? protectionSummary(m) : hasMonthlyReadings(m) && !m.ruleRecord
+            m.workbookMetric ? m.formula : m.fixedMetric ? [m.formula, m.scoring].filter(Boolean).join('；') : m.protection ? protectionSummary(m) : hasMonthlyReadings(m) && !m.ruleRecord
               ? '实际值 ÷ 本期目标（大数据按考核月、人员提供）' : m.ruleRecord
               ? metricRuleLabel(m)
               : m.category === C[3]
@@ -1264,14 +1293,14 @@
         ]),
       )
       .join('');
-    return `<p class="pa-note">${e([p.month, p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${table(['指标', '分类', '权重', '计分口径'], data)}${api.commissionBody(p)}<h3>下发记录</h3>${table(
-        ['接收人员', '人员编号', ...(c.role === '区域总' ? ['所属小区'] : []), '下发状态'],
+    return `<p class="pa-note">${e([p.month, p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${table(['指标', '分类', '权重', '计分口径'], data)}${referenceTable(p.metricReferences || [])}${api.commissionBody(p)}<h3>下发记录</h3>${table(
+        ['接收人员', '人员编号', '任职组织', '下发状态'],
         scoped(c, p)
           .map((x) =>
             row([
               e(x.name),
               e(x.id),
-              ...(c.role === '区域总' ? [e(x.district ?? c.visiblePeople.find(person => person.id === x.id)?.district)] : []),
+              e(x.store || x.district || x.org || c.visiblePeople.find(person => person.id === x.id)?.org || '—'),
               p.status === '草稿' ? '待下发' : '已下发',
             ]),
           )
@@ -1290,44 +1319,68 @@
   };
   function editPlan(c, orig) {
     if (!allowed(c, 'config')) return;
-    const eligible = c.people,
-      groups = unique(eligible.map(grp)),
+    const eligible = c.visiblePeople,
       source = orig || {},
       editing = orig?.status === '草稿',
       rev = orig?.status === '已下发';
-    if (!eligible.length) return;
+    const jobs = new Map();
+    for (const row of [...(window.PerfNationalMetrics?.jobs || []), ...eligible, ...(source.job ? [source] : [])]) {
+      const key = grp(row);
+      if (!jobs.has(key)) jobs.set(key, {biz:businessForJob(row), scope:row.scope, job:window.PerfNationalMetrics?.canonicalJob?.(row.job) || row.job});
+    }
+    const groups = [...jobs.keys()];
+    if (!groups.length) return;
     let chosen = source.job
       ? grp(source)
       : groups.find(
           (g) => !c.db.plans.some((p) => p.month === c.month && grp(p) === g && p.status !== '历史版本'),
         ) || groups[0];
+    const legacyVersions = key => c.db.plans.filter(p => p.month === c.month && p.org !== '全国' && grp(p) === key && p.status === '已下发');
     let items = clone(source.metrics || []),
       title = source.title || '',
-      selectedPeople = source.people?.map((x) => x.id),
+      selectedPeople = source.job ? unique([...(source.people || []), ...legacyVersions(chosen).flatMap(p => p.people || [])].map(x => x.id)) : null,
       isDirty = Boolean(title);
-    const group = () => eligible.find((x) => grp(x) === chosen),
+    const group = () => jobs.get(chosen),
       commissionChoices = () => window.PerfCommissionPool?.forPlan(c.month, group()) || [],
       participants = () => eligible.filter((x) => grp(x) === chosen),
-      available = (m) => compatible(m, group()) && !checkMetric(m),
-      pickable = () =>
-        c.db.metrics
-          .map((m) => resolveMetric(m, c.month, group()))
-          .filter((m) => available(m) && !items.some((x) => x.id === m.id));
-    function refreshDraftMetrics() {
-      items = items.map((m) => {
-        const master = c.db.metrics.find((x) => x.id === m.id);
-        if (!master) return bindDemoQuantity(m);
-        const next = resolveMetric(master, c.month, group());
-        if (next.fixedMetric || next.protection || m.protection || next.customRule || m.customRule || m.ruleRecord ||
-            (next.category === C[0] && next.algorithm === A[0]))
-          return { ...clone(next), weight: m.weight };
-        return m;
-      });
+      policyChoices = () => c.db.metrics.filter(m => [C[1], C[2], C[3]].includes(m.category))
+        .map(m => resolveMetric(m, c.month, group()))
+        .filter(m => compatible(m, group()) && !checkMetric(m));
+    function refreshDraftMetrics(restoreSelection) {
+      const old = new Map(items.map(m => [m.id, m]));
+      const previous = source.metrics?.filter(m => !m.workbookMetric && m.category === C[0]) || [];
+      const legacy = previous.filter(m => old.has(m.id)).map(m => ({...clone(m), weight: old.get(m.id).weight}));
+      const imported = jobMetrics(group()).filter(isScoreItem)
+        .filter(m => restoreSelection || legacy.length ? old.has(m.id) : num(m.weight))
+        .map(m => ({ ...workbookItem(m, group()), weight: old.get(m.id)?.weight ?? m.weight ?? '' }));
+      const policies = policyChoices().filter(m => old.has(m.id))
+        .map(m => ({ ...clone(m), weight: old.get(m.id).weight }));
+      items = [...imported, ...legacy, ...policies];
     }
-    refreshDraftMetrics();
+    // Rebalance an already complete allocation. Incomplete drafts keep their entered weights.
+    function resizeOtherWeights(before, after) {
+      const allocated = items.filter(m => weighted(m) && !isComprehensive(m));
+      if (allocated.some(m => !num(m.weight) || +m.weight <= 0) || Math.abs(sum(allocated) - before) > 1e-7) return;
+      const shares = allocated.map(m => {
+        const raw = +m.weight * after * 100 / before;
+        return {metric:m, cents:Math.max(1, Math.floor(raw)), remainder:raw - Math.floor(raw)};
+      });
+      let difference = after * 100 - shares.reduce((total, s) => total + s.cents, 0);
+      shares.sort((a,b) => difference >= 0 ? b.remainder - a.remainder : a.remainder - b.remainder);
+      for (const part of shares) {
+        if (difference > 0) { part.cents += 1; difference -= 1; }
+        else if (difference < 0 && part.cents > 1) {
+          const reduction = Math.min(-difference, part.cents - 1);
+          part.cents -= reduction;
+          difference += reduction;
+        }
+      }
+      for (const part of shares) part.metric.weight = part.cents / 100;
+    }
+    refreshDraftMetrics(Boolean(source.workbookVersion || items.some(m => m.workbookMetric)));
     c.modal(
       (rev ? '修订' : editing ? '编辑' : '新建') + '岗位方案',
-      `<form>${field('组织 / 层级 / 岗位', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset class="pa-plan-metrics"><legend>方案指标</legend><div data-items></div><div class="pa-weight-total" data-total></div><div class="pa-actions pa-metric-picker"><input name="metricSearch" type="search" aria-label="搜索可选指标" placeholder="搜索指标名称"><select name="metric" aria-label="可选指标"></select>${button('add', '加入方案', '')}</div><details class="pa-monthly-preview" data-preview hidden><summary>查看目标与实绩</summary><div data-preview-content></div></details></fieldset><div data-commission-picker></div><fieldset><legend>接收人员</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
+      `<form>${field('全国通用岗位（业务线 / 适用组织 / 岗位）', `<select name="group" ${orig ? 'disabled' : ''}>${opt(groups, chosen)}</select>`)}${field('方案名称', input('title', title || group().job + '月度绩效方案', 'required maxlength="100"'))}<fieldset class="pa-plan-metrics pa-workbook"><legend>方案指标</legend><div class="pa-evaluation-option" data-evaluation></div><div data-items></div><div data-legacy></div><div class="pa-weight-total" data-total></div><div data-references></div><div data-policies></div></fieldset><div data-commission-picker></div><fieldset><legend>本月下发名单</legend><div data-people></div></fieldset>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
       (d) => {
         const f = d.querySelector('form'),
           q = (k) => f.querySelector(k),
@@ -1338,9 +1391,9 @@
             q('[data-people]').innerHTML = rows
               .map(
                 (p) =>
-                  `<label style="display:inline-block;margin:3px 12px 3px 0"><input type="checkbox" name="recipients" value="${e(p.id)}" ${selectedPeople.includes(p.id) ? 'checked' : ''}>${e(p.name)}（${e(p.id)}）</label>`,
+                  `<label style="display:inline-block;margin:3px 12px 3px 0"><input type="checkbox" name="recipients" value="${e(p.id)}" ${selectedPeople.includes(p.id) ? 'checked' : ''}>${e(p.name)}（${e(p.id)}） · ${e(p.store || p.district || p.org)}</label>`,
               )
-              .join('');
+              .join('') || '<p class="pa-note">本月暂无可接收此岗位方案的人员，可先保存草稿。</p>';
           };
         function drawCommissions(selected = []) {
           const choices = commissionChoices();
@@ -1355,121 +1408,83 @@
             : '';
         }
         const fields = () => new Map(window.PerfMetricBindings.numberFields(c, group().biz).map(field => [field.key, field]));
-        const preview = q('[data-preview]');
-        let previewPersonId = '';
-        function drawPreview() {
-          const metrics = items.filter(hasMonthlyReadings);
-          preview.hidden = !metrics.length;
-          if (preview.hidden || !preview.open) return;
-          const recipients = participants().filter(p => selectedPeople.includes(p.id));
-          const content = q('[data-preview-content]');
-          if (!recipients.length) {
-            content.innerHTML = '<p>勾选接收人员后，可查看该员工当月的数据。</p>';
-            return;
-          }
-          const person = recipients.find(p => p.id === previewPersonId) || recipients[0];
-          previewPersonId = person.id;
-          const readings = window.PerfMetricBindings.values(c.month, person);
-          const known = fields();
-          const hasValue = key => readings[key] != null && readings[key] !== '';
-          const value = (key, m) => hasValue(key)
-            ? e(String(readings[key]) + (known.get(key)?.unit || m.readingUnit || '')) : '—';
-          const received = metrics.some(m => hasValue(m.targetKey) || hasValue(m.actualKey));
-          const incomplete = metrics.some(m => !hasValue(m.targetKey) || !hasValue(m.actualKey));
-          const picker = recipients.length === 1 ? e(person.name + '（' + person.id + '）')
-            : '<select aria-label="查看员工" data-preview-person>' + recipients.map(p => '<option value="' + e(p.id) + '"' +
-              (p.id === person.id ? ' selected' : '') + '>' + e(p.name + '（' + p.id + '）') + '</option>').join('') + '</select>';
-          content.innerHTML = '<div class="pa-reading-context">' + picker + '<span>' + e(c.month.replace('-', '年') + '月') +
-            ' · 大数据提供</span></div>' + (received
-            ? table(['指标', '本月目标', '本月实绩'], metrics.map(m => row([e(m.name), value(m.targetKey, m), value(m.actualKey, m)])).join('')) +
-              (incomplete ? '<small>— 表示数据尚未同步。</small>' : '')
-            : '<p>这位员工本月的目标和实绩尚未同步。</p>');
-          const select = content.querySelector('[data-preview-person]');
-          if (select) select.onchange = () => {
-            previewPersonId = select.value;
-            drawPreview();
-            content.querySelector('[data-preview-person]').focus();
-          };
-        }
-        preview.ontoggle = drawPreview;
         const drawTotal = () => {
           const total = pct(sum(items.filter(weighted)));
           const remaining = pct(100 - total);
           const label = remaining === 0 ? '已分配完成' : remaining > 0 ? '还需分配 ' + remaining + '%' : '需减少 ' + -remaining + '%';
           const summary = q('[data-total]');
           summary.hidden = !items.length;
-          summary.innerHTML = '权重合计 <strong>' + total + '%</strong><span>' + label + '</span>';
+          const included = items.some(isComprehensive);
+          const breakdown = included ? '综合评价 20% ＋ 其他计权项 ' + pct(total - 20) + '%' : '';
+          summary.innerHTML = '权重合计 <strong>' + total + '%</strong><small>' + breakdown + '</small><span>' + label + '</span>';
         };
-        function drawPicker() {
-          const opts = pickable().filter((m) => m.name.includes(f.elements.metricSearch.value.trim()));
-          q('[name=metric]').innerHTML =
-            '<option value="">选择要加入的指标</option>' +
-            C.map(
-              (k) =>
-                `<optgroup label="${k}">${opts
-                  .filter((m) => m.category === k)
-                  .map((m) => `<option value="${e(m.id)}">${e(m.name)}</option>`)
-                  .join('')}</optgroup>`,
-            ).join('');
-        }
         const draw = () => {
-          const known = fields();
-          drawPicker();
-          q('[data-items]').innerHTML = items.length
-            ? table(
-                ['考核指标', '权重', '考核方式', '操作'],
-                items
-                  .map((m, i) =>
-                    row([
-                      '<strong class="pa-plan-name">' + e(m.name) + '</strong><small class="pa-plan-category">' + e(m.category) + '</small>',
-                      weighted(m)
-                        ? `<span class="pa-weight-input"><input data-weight="${i}" type="number" min="0" max="100" step="0.01" aria-label="${e(m.name)}权重（%）" value="${e(m.weight)}"><span>%</span></span>`
-                        : '<span class="pa-no-weight">不计权重</span>',
-                      planRule(m, known),
-                      button('rm', '移除', 'pa-link', i),
-                    ]),
-                  )
-                  .join(''),
-              )
-            : '<p class="pa-note">请选择基础绩效指标。如本期包含综合评价，加入对应指标后分配 20% 权重。</p>';
-          q('[data-items]')
-            .querySelectorAll('[data-weight]')
-            .forEach(
-              (el) =>
-                (el.oninput = () => {
-                  items[+el.dataset.weight].weight = el.value === '' ? '' : +el.value;
-                  drawTotal();
-                }),
-            );
-          q('[data-items]')
-            .querySelectorAll('[data-rm]')
-            .forEach(
-              (el) =>
-                (el.onclick = () => {
-                  items.splice(+el.dataset.rm, 1);
-                  draw();
-                }),
-            );
-          drawTotal();
-          drawPreview();
-        };
-        q('[data-add]').onclick = () => {
-          const m = pickable().find((m) => m.id === f.elements.metric.value);
-          if (!m) {
-            err('请先选择一个指标。');
-            return;
+          const rows = jobMetrics(group());
+          const available = rows.filter(isScoreItem).map(m => workbookItem(m, group()));
+          const allPolicies = policyChoices();
+          const evaluation = items.find(isComprehensive) || allPolicies.find(isComprehensive);
+          const inPlan = items.some(isComprehensive);
+          const storeJob = group().scope === '一线（1+N）';
+          const owner = storeJob ? '1+N店长（总经理）' : '所属大区';
+          const evaluationName = storeJob ? '店长综合评价' : '大区综合评价';
+          const box = q('[data-evaluation]');
+          box.innerHTML = '<div><strong>个人综合评价' + (inPlan ? ' · 20%' : '') +
+            '</strong><small>' + owner + '对每位员工评分' +
+            (inPlan ? '，其余计权项合计 80%。' : '，可按本期方案选配。') + '</small></div>' +
+            '<button type="button" data-evaluation-toggle aria-pressed="' + inPlan + '"' + (evaluation ? '' : ' disabled') +
+            '>' + (inPlan ? '移除综合评价' : '添加' + evaluationName + '（20%）') + '</button>';
+          q('[data-evaluation-toggle]').onclick = () => {
+            if (inPlan) {
+              items = items.filter(m => !isComprehensive(m));
+              resizeOtherWeights(80, 100);
+            } else if (evaluation) {
+              resizeOtherWeights(100, 80);
+              items.push({ ...clone(evaluation), weight: 20 });
+            }
+            draw();
+            q('[data-evaluation-toggle]').focus();
+          };
+          const policies = allPolicies.filter(m => !isComprehensive(m));
+          const previous = (source.metrics || []).filter(m => !m.workbookMetric && m.category === C[0]);
+          const choices = [...available, ...previous, ...policies];
+          function optionRow(m) {
+            const current = items.find(item => item.id === m.id);
+            const check = '<input type="checkbox" data-use="' + e(m.id) + '" aria-label="纳入' + e(m.name) + '"' +
+              (current ? ' checked' : '') + '>';
+            const name = '<strong class="pa-plan-name">' + e(m.name) + '</strong>' +
+              (m.note ? '<small class="pa-plan-category">' + e(m.note) + '</small>' : '');
+            const weight = !current || !weighted(m) ? '—' : isComprehensive(m) ? '20%' :
+              '<span class="pa-weight-input"><input type="number" min="0" max="100" step="0.01" data-weight="' +
+              e(m.id) + '" aria-label="' + e(m.name) + '权重" value="' + e(current.weight) + '"><span>%</span></span>';
+            return row([check, name, planRule(m, fields()), weight]);
           }
-          err('');
-          items.push({
-            ...clone(m),
-            weight: m.category === C[0] && !items.some(weighted) ? 100 : isComprehensive(m) ? 20 : m.category === C[3] ? '' : 0,
-          });
-          draw();
+          const headers = ['选用', '指标名称', '计算公式 / 计分口径', '权重'];
+          q('[data-items]').innerHTML = available.length ? table(headers, available.map(optionRow).join('')) :
+            '<p class="pa-note">三类岗位指标清单尚未列出该岗位可选的绩效指标。</p>';
+          q('[data-legacy]').innerHTML = previous.length ? '<h4>原方案已选指标</h4>' +
+            table(headers, previous.map(optionRow).join('')) : '';
+          q('[data-references]').innerHTML = referenceTable(rows.filter(m => !isScoreItem(m)));
+          const activePolicies = items.filter(m => m.category !== C[0] && !isComprehensive(m));
+          const policyBox = q('[data-policies]');
+          const open = policyBox.querySelector('details')?.open ?? false;
+          policyBox.innerHTML = policies.length ? '<details class="pa-source-notes"' + (open ? ' open' : '') +
+            '><summary>其他评价、保护与扣罚' + (activePolicies.length ? '（已选 ' + activePolicies.length + ' 项）' : '（选配）') + '</summary>' +
+            table(headers, policies.map(optionRow).join('')) + '</details>' : '';
+          for (const el of f.querySelectorAll('[data-use]')) el.onchange = () => {
+            const m = choices.find(choice => choice.id === el.dataset.use);
+            if (el.checked) items.push({ ...clone(m), weight: isComprehensive(m) ? 20 : weighted(m) ? m.weight ?? '' : 0 });
+            else items = items.filter(item => item.id !== m.id);
+            draw();
+          };
+          for (const el of f.querySelectorAll('[data-weight]')) el.oninput = () => {
+            items.find(m => m.id === el.dataset.weight).weight = el.value === '' ? '' : Number(el.value);
+            drawTotal();
+          };
+          drawTotal();
         };
-        f.elements.metricSearch.oninput = drawPicker;
         q('[data-people]').onchange = () => {
           selectedPeople = Array.from(f.querySelectorAll('[name=recipients]:checked'), el => el.value);
-          drawPreview();
+
         };
         f.elements.title.oninput = () => {
           isDirty = true;
@@ -1494,21 +1509,24 @@
           const g = group(),
             list = Array.from(f.querySelectorAll('[name=recipients]:checked')).map((el) => el.value),
             selectedCommissions = new Set(Array.from(f.querySelectorAll('[name=commission]:checked'), el => el.value)),
+            priorIds = unique([...(rev ? [orig.id] : predecessors(source)), ...legacyVersions(chosen).map(p => p.id)]),
             record = {
               id: editing ? orig.id : id(),
               title: f.elements.title.value.trim(),
               biz: g.biz,
-              org: g.org,
+              org: '全国',
               scope: g.scope,
               job: g.job,
               month: c.month,
               status: '草稿',
-              version: rev ? (orig.version || 1) + 1 : orig?.version || 1,
-              priorId: rev ? orig.id : orig?.priorId,
+              version: Math.max(editing ? orig.version || 1 : 1, ...c.db.plans.filter(p => priorIds.includes(p.id)).map(p => (p.version || 1) + 1)),
+              priorIds,
               people: participants()
                 .filter((p) => list.includes(p.id))
                 .map(recipientSnapshot),
               metrics: clone(items),
+              workbookVersion: '2026-12-02',
+              metricReferences: jobMetrics(g).filter(m => !isScoreItem(m)),
               commissions: commissionChoices().filter(m => selectedCommissions.has(m.id)),
               updatedAt: now(),
               createdBy: c.role,
@@ -1517,12 +1535,12 @@
             err('请填写方案名称。');
             return;
           }
-          if (!record.people.length) {
-            err('请勾选接收人员。');
+          if (c.db.plans.some(p => p.org === '全国' && grp(p) === chosen && p.month === c.month && p.status !== '历史版本' && p.id !== record.id && !priorIds.includes(p.id))) {
+            err('本月已有该岗位的全国方案，请在列表中编辑或修订。');
             return;
           }
           if (fixedMode()) {
-            const invalid = items.find(m => checkMetric(m) || !compatible(window.PerfFixedPool.get(m.id), g));
+            const invalid = items.find(m => checkMetric(m) || !compatible(m.workbookMetric ? m : window.PerfFixedPool.get(m.id), g));
             if (invalid) {
               err(invalid.name + '不在当前岗位可选的固定指标目录内，请移除或重新选择。');
               return;
@@ -1532,7 +1550,8 @@
           const overlap = c.db.plans.find(
             (p) =>
               p.id !== record.id &&
-              p.id !== record.priorId &&
+              !priorIds.includes(p.id) &&
+              (p.org === '全国' || p.status !== '草稿' || grp(p) !== chosen) &&
               p.month === record.month &&
               p.status !== '历史版本' &&
               record.people.some((y) => p.people.some((x) => x.id === y.id)),
@@ -1556,21 +1575,22 @@
     const errors = () =>
       plans.map((p) => {
         if (p.status !== '草稿') return '该方案已下发';
-        if (p.people.some((y) => !c.people.some((x) => x.id === y.id && grp(x) === grp(p))))
+        if (p.org !== '全国') return '请先编辑旧地区草稿，核对全国岗位和本月下发名单后保存。';
+        const priorIds = predecessors(p);
+        if (p.people.some((y) => !c.visiblePeople.some((x) => x.id === y.id && grp(x) === grp(p))))
           return '人员岗位或组织已变更，请重新选择接收人员。';
         if (
           c.db.plans.some(
             (v) =>
               v.month === p.month &&
               v.status === '已下发' &&
-              v.id !== p.priorId &&
+              !priorIds.includes(v.id) &&
               v.people.some((x) => p.people.some((y) => x.id === y.id)),
           )
         )
           return '部分人员已有生效方案';
         if (
-          p.priorId &&
-          c.db.plans.find((v) => v.id === p.priorId)?.people.some((y) => !p.people.some((x) => x.id === y.id))
+          c.db.plans.filter(v => priorIds.includes(v.id)).some(v => v.people.some(y => !p.people.some(x => x.id === y.id)))
         )
           return '修订版下发必须覆盖原版全部人员，请补全名单。';
         for (const m of p.metrics) {
@@ -1591,9 +1611,9 @@
     const errs = errors();
     const hasCommissions = plans.some(p => p.commissions?.length);
     const preview = table(
-      ['方案', '组织 / 岗位', '接收人员', ...(hasCommissions ? ['随方案下发的提成指标及公式'] : []), '校验'],
+      ['方案', '适用组织 / 岗位', '本次接收人员', ...(hasCommissions ? ['随方案下发的提成指标及公式'] : []), '校验'],
       plans.map((p, i) => row([
-        e(p.title) + ' · V' + e(p.version), e(p.org) + ' / ' + e(p.job), e(p.people.map(x => x.name).join('、')),
+        e(p.title) + ' · V' + e(p.version) + (predecessors(p).length > 1 ? '<small>下发后替代 ' + predecessors(p).length + ' 个原版本</small>' : ''), e(p.scope) + ' / ' + e(p.job), e(p.people.map(x => [x.name, x.store || x.district || x.org].filter(Boolean).join(' · ')).join('、') || '暂无接收人员'),
         ...(hasCommissions ? [(p.commissions || []).map(m => e(m.name) + ' · ' + e(m.formula)).join('<br>') || '—'] : []),
         e(errs[i] || '可下发'),
       ])).join(''),
@@ -1611,10 +1631,7 @@
           }
           for (const p of plans) {
             if (fixedMode()) p.metrics = fixedSnapshots(p.metrics);
-            if (p.priorId) {
-              const prior = c.db.plans.find((x) => x.id === p.priorId);
-              if (prior) prior.status = '历史版本';
-            }
+            for (const prior of c.db.plans.filter(v => predecessors(p).includes(v.id))) prior.status = '历史版本';
             Object.assign(p, { status: '已下发', releasedAt: now(), releasedBy: c.role });
           }
           c.save();
@@ -1640,9 +1657,10 @@
       }),
       filters = filterBox(c, key, [
         ['name', '方案名称'],
-        ['biz', '业务线', unique(c.visiblePeople.map((x) => x.biz))],
-        ['org', '组织', unique(c.visiblePeople.map((x) => x.org))],
-        districtView ? ['district', '小区', unique(all.flatMap(p => p.districts))] : ['scope', '层级', unique(c.visiblePeople.map((x) => x.scope))],
+        ['biz', '业务线', unique(all.map(x => x.biz))],
+        ['scope', '适用组织', unique(all.map(x => x.scope))],
+        ['job', '适用岗位', unique(all.map(x => x.job))],
+        ...(districtView ? [['district', '所属小区', unique(all.flatMap(p => p.districts))]] : []),
         ['status', '方案状态', districtView ? unique(all.map(p => p.status)) : ['草稿', '已下发', '历史版本']],
       ]),
       rows = validRows(all, s),
@@ -1668,8 +1686,8 @@
     if (c.role !== '小区') c.on('[data-p-export]', 'click', () =>
       c.csv(
         '岗位方案-' + c.month,
-        ['月份', '方案', '岗位', '组织', ...(districtView ? ['所属小区', '可见接收人员'] : []), '人数', '状态'],
-        rows.map((p) => [p.month, p.title, p.job, p.org,
+        ['月份', '方案', '岗位', '适用组织', ...(districtView ? ['所属小区', '可见接收人员'] : []), '人数', '状态'],
+        rows.map((p) => [p.month, p.title, p.job, p.scope,
           ...(districtView ? [p.districts.join('、'), p.people.map(x => x.name).join('、')] : []),
           scoped(c, p).length, p.status]),
       ),
@@ -1694,8 +1712,7 @@
         '方案名称',
         '业务线',
         '适用岗位',
-        '组织',
-        '适用层级',
+        '适用组织',
         '覆盖人数',
         '状态',
         '版本',
@@ -1712,10 +1729,9 @@
                     : '',
                 ]
               : []),
-            e(p.title),
+            e(p.title) + (p.org && p.org !== '全国' ? '<small class="pa-plan-category">旧版 · ' + e(p.org) + '</small>' : ''),
             e(p.biz),
             e(p.job),
-            e(p.org),
             e(p.scope),
             String(scoped(c, p).length),
             `<span class="pa-badge ${p.status === '已下发' ? 'ok' : p.status === '草稿' ? 'warn' : ''}">${e(p.status)}</span>`,
@@ -1736,7 +1752,7 @@
       '<div class="pa-stats">' +
       stats.map(([k, v]) => `<div class="pa-stat"><strong>${v}</strong><span>${k}</span></div>`).join('') +
       '</div>' +
-      card('岗位方案列表', t + nav, controls)
+      card('全国岗位方案', t + nav, controls)
     );
   };
 })();

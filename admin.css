@@ -959,3 +959,23 @@
   .pa-weight-input input { width: 47px; padding-inline: 3px !important; }
   .pa-plan-metrics .pa-metric-picker { flex-wrap: wrap; }
 }
+
+.pa-workbook .pa-table { table-layout: fixed; width: 100%; }
+.pa-workbook [data-items] th:first-child, .pa-workbook [data-policies] th:first-child { width: 46px; }
+.pa-workbook [data-items] th:nth-child(2), .pa-workbook [data-policies] th:nth-child(2) { width: 25%; }
+.pa-workbook [data-items] th:last-child, .pa-workbook [data-policies] th:last-child { width: 92px; }
+.pa-workbook .pa-table td { white-space: normal; overflow-wrap: anywhere; }
+.pa-workbook input[type=checkbox] { width: 16px; height: 16px; }
+.pa-source-notes { margin: 12px 0 0; }
+.pa-source-notes summary { cursor: pointer; color: #345176; padding: 8px 2px; }
+@media (max-width: 650px) {
+  .pa-workbook .pa-scroll { overflow-x: auto; }
+  .pa-workbook .pa-table { min-width: 540px; }
+}
+
+.pa-evaluation-option { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:14px 16px; margin:2px 0 14px; border:1px solid #d6e1f5; background:#f6f9ff; border-radius:6px; }
+.pa-evaluation-option strong, .pa-evaluation-option small { display:block; }
+.pa-evaluation-option small { margin-top:3px; color:#4b5b73; }
+.pa-evaluation-option button { color:#174db6; border-color:#b8cbee; }
+.pa-evaluation-option [aria-pressed=true] { color:#46536a; }
+.pa-weight-total { flex-wrap:wrap; }
