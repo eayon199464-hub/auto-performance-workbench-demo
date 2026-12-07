@@ -73,14 +73,15 @@
     return p.storeElectives ? 20 : 0;
   }
   function routeOwner(p) {
+    if (p.scope === regional) return regionManager;
     if (!localShare(p)) return business;
-    return p.scope === regional || isStoreLead(p) ? regionManager : storeManager;
+    return isStoreLead(p) ? regionManager : storeManager;
   }
   function statusLabel(p) {
     if (p.status !== '草稿') return p.status;
     if (ownerOf(p) === regionManager) return '待大区办理';
     if (ownerOf(p) === storeManager) return '待店长办理';
-    return !localShare(p) && p.people?.length && Math.abs(sum((p.metrics || []).filter(weighted))-100) < 1e-7 ? '待业务下发' : '总部配置中';
+    return routeOwner(p) === business && p.people?.length && Math.abs(sum((p.metrics || []).filter(weighted))-100) < 1e-7 ? '待业务下发' : '总部配置中';
   }
   function appliesAt(p) {
     if (p.scope === regional && p.areaOverride) return p.org;
@@ -98,7 +99,7 @@
   function canEditPlan(c, p) {
     if (!c.isOpen('config')) return false;
     if (!p || p.status === '已下发') return c.role === headquarters;
-    return inCharge(c, p);
+    return inCharge(c, p) && (c.role === headquarters || localShare(p) > 0);
   }
   function canReleasePlan(c,p) {
     return p?.status === '草稿' && c.isOpen('release') && c.role === routeOwner(p) &&
@@ -108,6 +109,7 @@
     return c.isOpen('config') && c.role === headquarters && inCharge(c,p) && routeOwner(p) !== business;
   }
   function handoffLabel(p) {
+    if (p.scope === regional && !localShare(p)) return '交大区下发';
     return routeOwner(p) === regionManager ? '交大区办理' : '交店长办理';
   }
   api.pendingPlans = c => c.db.plans.filter(p => p.month === c.month && p.status === '草稿' &&
@@ -758,7 +760,7 @@
       if (!base) continue;
       db.plans.unshift({...clone(prior), id:draftId, title:person.job + '月度绩效方案', org:store ? '全国' : person.org,
         scope:person.scope, workflowOwner:store ? storeManager : regionManager, areaOverride:!store, regionElectives:!store, storeElectives:store, allocationVersion:1,
-        headOfficeItems:[base.id], handoffUnit:store ? person.store : person.org, status:'草稿', priorIds:[prior.id],
+        headOfficeItems:[base.id], handoffUnit:store ? window.PerfAdmin.storeTitle(person) : person.org, status:'草稿', priorIds:[prior.id],
         version:(prior.version || 1)+1, metrics:[{...clone(base),weight:store ? 80 : 50}], people:[recipientSnapshot(person)],
         createdBy:business, handedOffAt:'演示交办', releasedAt:'',releasedBy:''});
       added=true;
@@ -1279,9 +1281,14 @@
       const person = roster.get(snapshot.id);
       if (!person) return false;
       const matchesRegion = !p.org || p.org === '全国' || p.org === person.org;
-      if (c.role === '1+N店长')
-        return p.scope === '一线（1+N）' && matchesRegion &&
-          (!p.store || p.store === person.store) && c.canSeePerson({...person,...snapshot});
+      if (c.role === '1+N店长') {
+        const store = window.PerfAdmin.storeTitle(person);
+        return p.scope === storeScope && matchesRegion && !!store &&
+          (!snapshot.org || snapshot.org === person.org) &&
+          (!snapshot.store || window.PerfAdmin.storeTitle({...person,store:snapshot.store}) === store) &&
+          (!p.store || window.PerfAdmin.storeTitle({...person,store:p.store}) === store) &&
+          c.canSeePerson(person);
+      }
       if (c.role !== '区域总') return true;
       if (leads.some(lead => lead.id === person.id && lead.org === p.org))
         return matchesRegion && (!snapshot.org || snapshot.org === person.org) && (!snapshot.store || snapshot.store === person.store);
@@ -1508,7 +1515,7 @@
           target.innerHTML = regionalSelect + '<label><input type="checkbox" name="localElectives"' + (share() ? ' checked' : '') +
             '> 预留 ' + portion + '% 由' + assignee + '自主配置</label><p class="pa-note">' + (share()
               ? '总部配置 ' + (100-portion) + '%，再由' + assignee + '补充 ' + portion + '% 并下发。'
-              : '总部配置全部指标后，由后台业务老师直接下发。') + '</p>';
+              : area ? '总部配置统一指标后，交各大区总核对并下发。' : '总部配置全部指标后，由后台业务老师直接下发。') + '</p>';
           if (area) q('[name=planOrg]').onchange = ev => { org = ev.target.value; selectedPeople = null; drawRecipients(); };
           q('[name=localElectives]').onchange = ev => {
             const oldBudget = 100 - share();
@@ -1718,7 +1725,7 @@
     let error = '';
     for (const rec of p.people || []) {
       const person = c.visiblePeople.find(v => v.id === rec.id && grp(v) === grp(p));
-      const unit = person && (next === regionManager ? person.org : person.store);
+      const unit = person && (next === regionManager ? person.org : window.PerfAdmin.storeTitle(person));
       if (!unit || (next === regionManager && !isStoreLead(p) && (!person.district || person.store || person.performanceOrgLevel !== '小区'))) {
         error = '接收人员的任职组织不完整，请先核对本月名册。';
         break;
@@ -1731,14 +1738,14 @@
       const fixed = (p.metrics || []).filter(weighted), quota = 100 - localShare(p);
       if (!fixed.length || fixed.some(m => !num(m.weight) || +m.weight <= 0 || isComprehensive(m)) ||
           Math.abs(sum(fixed) - quota) > 1e-7)
-        error = '请先将总部固定指标权重配足 ' + quota + '%，为接收方预留 ' + localShare(p) + '%。';
+        error = '请先将总部固定指标权重配足 ' + quota + '%' + (localShare(p) ? '，为接收方预留 ' + localShare(p) + '%' : '') + '。';
     }
     if (!error && c.db.plans.some(v => v.id !== p.id && v.month === p.month && v.status === '草稿' &&
       ownerOf(v) !== headquarters && v.people?.some(one => p.people.some(other => other.id === one.id)))) {
       error = '该岗位的接收人员已有方案正在办理，请先处理已有任务。';
     }
     const summary = table(['办理组织', '下一步', '接收人员'],
-      [...buckets].map(([unit, people]) => row([unit, next === regionManager ? '大区总补充并下发' : '店长选配并下发',
+      [...buckets].map(([unit, people]) => row([unit, next === regionManager ? (localShare(p) ? '大区总补充并下发' : '大区总核对并下发') : '店长选配并下发',
         people.map(x => x.name).join('、')].map(e))).join(''));
     c.modal(handoffLabel(p), summary + '<p class="pa-note">员工将在方案正式下发后收到通知。</p><p class="pa-error" role="alert">' +
       e(error) + '</p><footer class="pa-actions">' + button('cancel','取消','') +
@@ -1749,6 +1756,7 @@
         const assignments = [...buckets].map(([unit, people], index) => ({
           ...clone(p), id:index ? id() : p.id, workflowOwner:next, handoffUnit:unit,
           org: next === regionManager ? unit : p.org, handedOffAt:now(),
+          regionElectives:p.scope === regional && localShare(p) > 0,
           headOfficeItems:p.metrics.filter(m => !weighted(m) || +m.weight > 0).map(m => m.id), people,
         }));
         c.db.plans.splice(c.db.plans.indexOf(p),1,...assignments);
