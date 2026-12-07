@@ -219,12 +219,18 @@
       typeof person.district === 'string' && Boolean(person.district.trim()) &&
       !['未知', '未知小区', '未分配', '—'].includes(person.district.trim());
   }
+  function storeTitle(person) {
+    const region=String(person.org || '').trim(), store=String(person.store || '').trim();
+    if (!region || !store) return '';
+    const prefix=region+' · ';
+    return store.startsWith(prefix) ? store : prefix+store;
+  }
   function visible(person) {
     switch (session.role) {
       case '区域总':
         return isDistrictSubject(person) && person.org === scopeNames['区域总'];
       case '1+N店长':
-        return person.scope === '一线（1+N）' && person.store === scopeNames[session.role];
+        return person.scope === '一线（1+N）' && storeTitle(person) === scopeNames[session.role];
       case '小区':
       case '1线员工':
         return Boolean(person.id) && person.id === window.PFIdentity?.employeeId();
@@ -433,10 +439,12 @@
   }
   function demoDirectory(ctx) {
     const month = ctx.month;
-    const performanceRoles = {library:'business',plans:'business',tracking:'region',tasks:'business',results:'hrbp',calendar:'hrbp',mine:'employee'};
+    const performanceRoles = {library:'business',plans:'hrbp',tracking:'region',tasks:'business',results:'hrbp',calendar:'hrbp',mine:'employee'};
     const links = Object.entries(performanceRoles).map(([key,role]) =>
       demoLink({name:key === 'library' ? '绩效指标池' : menus[key],href:'#' + pathname(key)},role,month));
-    links.push(demoLink({name:'大区补充与下发方案',href:'#performance/jobs'},'region',month),
+    links.push(demoLink({name:'业务老师下发统一方案',href:'#performance/jobs'},'business',month),
+      demoLink({name:'门店选配与下发方案',href:'#performance/jobs'},'store',month),
+      demoLink({name:'大区补充与下发方案',href:'#performance/jobs'},'region',month),
       demoLink({name:'门店综合评价、谈话与扣罚确认',href:'#performance/tasks'},'store',month),
       demoLink({name:'小区人员综合评价',href:'#performance/tasks'},'region',month));
     const main = {id:'performance', title:'绩效管理', links};
@@ -472,6 +480,10 @@
     } else if (permitted('plans') || personal) {
       metrics.unshift({label:personal ? '本人岗位方案' : '已下发方案', value:eligiblePlans.length,
         unit:'份', href:perfLink(personal ? 'mine' : 'plans').href});
+    }
+    if (permitted('plans') && ['后台HRBP','后台业务老师','区域总','1+N店长'].includes(ctx.role)) {
+      metrics.unshift({label:ctx.role === '后台业务老师' ? '待直接下发方案' : ctx.role === '后台HRBP' ? '待配置岗位方案' : '待选配岗位方案',
+        value:window.PerfPlans.pendingPlans(ctx), unit:'份', href:perfLink('plans').href});
     }
     const modules = [{id:'performance', title:'绩效管理', links:performanceLinks, metrics:metrics.filter(item => permitted('results') || item.href !== perfLink('results').href)},
       ...session.options.workbenchModules(ctx.month, ctx.role)];
@@ -572,8 +584,7 @@
       '</div></main></div>'
     );
   }
-  function monthContext(month) {
-    const db = session.db;
+  function monthPeople(month) {
     const people = roster(month);
     if (fixedPool) {
       people.push({
@@ -583,6 +594,11 @@
     }
     const examples = month === '2026-11' && people.some(p => p.id === 'E011') ? window.PerfPlans.workflowExamples() : [];
     people.push(...examples);
+    return people;
+  }
+  function monthContext(month) {
+    const db = session.db, people = monthPeople(month);
+    const examples = people.filter(person => ['E121','E122'].includes(person.id));
     const visiblePeople = people.filter(visible);
     const firstVisit = !db.planMonths?.[month];
     const reassignedDrafts = window.PerfPlans.init(db, people, month);
@@ -590,6 +606,9 @@
     if (firstVisit || seededWorkflow || reassignedDrafts) save();
     return {
       month, visiblePeople,
+      historyPeople: at => /^\d{4}-(0[1-9]|1[0-2])$/.test(at) ? monthPeople(at).filter(visible) : [],
+      planStoreLeads: session.role === '区域总' ? people.filter(p => p.scope === '一线（1+N）' &&
+        ['1+N店长','1+N总经理','全功能总经理'].includes(p.job) && p.store && p.org === scopeNames['区域总']) : [],
       people: ['后台HRBP', '后台业务老师'].includes(session.role) ? people : visiblePeople,
       isOpen: (stage, at = month) => isOpen(stage, at),
       hasEnded: (stage, at = month) => hasEnded(stage, at),
@@ -782,7 +801,7 @@
   document.addEventListener('performance-rule-update', () => {
     if (!session.dialog) refresh();
   });
-  window.PerfAdmin = { mount, isAdminRoute, close, isDistrictSubject };
+  window.PerfAdmin = { mount, isAdminRoute, close, isDistrictSubject, storeTitle };
   window.addEventListener('storage', (e) => {
     if (e.key !== storageKey || !isAdminRoute(location.hash.slice(1))) return;
     if (session.dialog?.overlay.querySelector('[data-pr-evidence] input[type=file]')) return;

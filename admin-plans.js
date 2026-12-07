@@ -61,17 +61,26 @@
     const superseded = new Set(plan.status === '已下发' ? plan.supersededPeople || [] : []);
     return (plan.people || []).filter(person => !superseded.has(person.id));
   }
+  const headquarters = '后台HRBP';
+  const isStoreLead = p => p.scope === storeScope && ['1+N店长','1+N总经理','全功能总经理'].includes(p.job);
+  api.isStoreLead = isStoreLead;
   function ownerOf(p) {
-    return p.workflowOwner || business;
+    if (p.workflowOwner === '1+N总经理') return storeManager;
+    return [regionManager, storeManager].includes(p.workflowOwner) ? p.workflowOwner : headquarters;
+  }
+  function localShare(p) {
+    if (p.scope === regional) return (p.regionElectives ?? (ownerOf(p) === regionManager)) ? 50 : 0;
+    return p.storeElectives ? 20 : 0;
   }
   function routeOwner(p) {
-    return p.scope === regional ? regionManager : p.storeElectives ? storeManager : business;
+    if (!localShare(p)) return business;
+    return p.scope === regional || isStoreLead(p) ? regionManager : storeManager;
   }
   function statusLabel(p) {
     if (p.status !== '草稿') return p.status;
     if (ownerOf(p) === regionManager) return '待大区办理';
     if (ownerOf(p) === storeManager) return '待店长办理';
-    return '后台草稿';
+    return !localShare(p) && p.people?.length && Math.abs(sum((p.metrics || []).filter(weighted))-100) < 1e-7 ? '待业务下发' : '总部配置中';
   }
   function appliesAt(p) {
     if (p.scope === regional && p.areaOverride) return p.org;
@@ -84,22 +93,25 @@
   }
   function inCharge(c,p) {
     return !!p && p.status === '草稿' && ownerOf(p) === c.role &&
-      (c.role === business || (p.people?.length && scoped(c,p).length === p.people.length));
+      (c.role === headquarters || (p.people?.length && scoped(c,p).length === p.people.length));
   }
   function canEditPlan(c, p) {
-    if (!c.isOpen('config') || c.role === '后台HRBP') return false;
-    if (!p) return c.role === business;
-    return p.status === '已下发' ? c.role === business : inCharge(c, p);
+    if (!c.isOpen('config')) return false;
+    if (!p || p.status === '已下发') return c.role === headquarters;
+    return inCharge(c, p);
   }
   function canReleasePlan(c,p) {
-    return c.isOpen('release') && inCharge(c,p) && c.role === routeOwner(p);
+    return p?.status === '草稿' && c.isOpen('release') && c.role === routeOwner(p) &&
+      (c.role === business ? ownerOf(p) === headquarters : inCharge(c,p));
   }
   function canHandoff(c,p) {
-    return c.isOpen('config') && c.role === business && inCharge(c,p) && routeOwner(p) !== business;
+    return c.isOpen('config') && c.role === headquarters && inCharge(c,p) && routeOwner(p) !== business;
   }
   function handoffLabel(p) {
     return routeOwner(p) === regionManager ? '交大区办理' : '交店长办理';
   }
+  api.pendingPlans = c => c.db.plans.filter(p => p.month === c.month && p.status === '草稿' &&
+    (canEditPlan(c,p) || canReleasePlan(c,p))).length;
   const isComprehensive = m => m?.category === C[3] && (
     ['demo-behavior', 'fixed-manual-evaluation'].includes(m.id) || /综合(?:行为)?评价|店长自主评价/.test(m.name || '')
   );
@@ -489,12 +501,24 @@
     db.plans ||= [];
     db.planMonths ||= {};
     db.metricHistory ||= [];
-    const oldStoreDrafts = db.plans.filter(p => p.status === '草稿' && p.scope === storeScope &&
-      !p.storeElectives && p.workflowOwner === '后台HRBP');
+    // Previously assigned drafts had no enforceable local budget. Preserve their selections
+    // for HQ to review; issued versions and recipients keep the exact historic snapshot.
+    const oldStoreDrafts = db.plans.filter(p => p.status === '草稿' && !p.allocationVersion &&
+      [regionManager,storeManager].includes(ownerOf(p)));
     for (const p of oldStoreDrafts) {
-      p.workflowOwner = business;
-      p.handoffUnit = '';
-      p.headOfficeItems = [];
+      p.regionElectives = p.scope === regional;
+      p.storeElectives = p.scope === storeScope;
+      const share = localShare(p);
+      const base = p.metrics.find(m => weighted(m) && !isComprehensive(m));
+      if (p.id?.startsWith('workflow-assignment-') && p.metrics.length === 1 && base && !p.updatedAt) {
+        base.weight = 100 - share;
+        p.headOfficeItems = [base.id];
+      } else {
+        p.workflowOwner = headquarters;
+        p.handoffUnit = '';
+        p.headOfficeItems = [];
+      }
+      p.allocationVersion = 1;
     }
     if (fixedMode()) {
       db.metrics = fixedMetrics().map(m => window.PerfFixedPool.snapshot(m));
@@ -733,9 +757,9 @@
       const base = prior.metrics.find(m => m.category === C[0] && m.fixedMetric);
       if (!base) continue;
       db.plans.unshift({...clone(prior), id:draftId, title:person.job + '月度绩效方案', org:store ? '全国' : person.org,
-        scope:person.scope, workflowOwner:store ? storeManager : regionManager, areaOverride:!store, storeElectives:store,
-        headOfficeItems:[], handoffUnit:store ? person.store : person.org, status:'草稿', priorIds:[prior.id],
-        version:(prior.version || 1)+1, metrics:[{...clone(base),weight:100}], people:[recipientSnapshot(person)],
+        scope:person.scope, workflowOwner:store ? storeManager : regionManager, areaOverride:!store, regionElectives:!store, storeElectives:store, allocationVersion:1,
+        headOfficeItems:[base.id], handoffUnit:store ? person.store : person.org, status:'草稿', priorIds:[prior.id],
+        version:(prior.version || 1)+1, metrics:[{...clone(base),weight:store ? 80 : 50}], people:[recipientSnapshot(person)],
         createdBy:business, handedOffAt:'演示交办', releasedAt:'',releasedBy:''});
       added=true;
     }
@@ -1247,7 +1271,9 @@
     return { id, name, org, scope, performanceOrgLevel, district, store, primaryJob, concurrentJob };
   }
   function scoped(c, p) {
-    const roster = new Map(c.visiblePeople.map(person => [person.id, person]));
+    const leads = c.role === regionManager && isStoreLead(p) && p.handoffUnit && p.handoffUnit === p.org &&
+      (ownerOf(p) === regionManager || p.releasedBy === regionManager) ? c.planStoreLeads || [] : [];
+    const roster = new Map([...c.visiblePeople, ...leads].map(person => [person.id, person]));
     const districts = c.role === '区域总' ? new Set(c.visiblePeople.map(person => person.district)) : null;
     return activePeople(p).filter(snapshot => {
       const person = roster.get(snapshot.id);
@@ -1257,6 +1283,8 @@
         return p.scope === '一线（1+N）' && matchesRegion &&
           (!p.store || p.store === person.store) && c.canSeePerson({...person,...snapshot});
       if (c.role !== '区域总') return true;
+      if (leads.some(lead => lead.id === person.id && lead.org === p.org))
+        return matchesRegion && (!snapshot.org || snapshot.org === person.org) && (!snapshot.store || snapshot.store === person.store);
       if (!matchesRegion || p.scope !== '区域中台' || p.store) return false;
       if (p.performanceOrgLevel != null && p.performanceOrgLevel !== '小区') return false;
       if ((p.district != null && !districts.has(p.district)) ||
@@ -1365,14 +1393,15 @@
   };
   function editPlan(c, orig) {
     if (!canEditPlan(c, orig)) return;
-    const eligible = c.visiblePeople,
+    const eligible = c.role === regionManager && orig && isStoreLead(orig)
+      ? c.planStoreLeads || [] : c.visiblePeople,
       source = orig || {},
       editing = orig?.status === '草稿',
       rev = orig?.status === '已下发',
       localOwner = c.role === regionManager || c.role === storeManager;
     let org = source.areaOverride || source.handoffUnit && source.scope === regional
       ? source.org : '全国';
-    let storeElectives = !!source.storeElectives;
+    let storeElectives = !!source.storeElectives, regionElectives = !!source.regionElectives;
     const locked = new Set(localOwner ? source.headOfficeItems || [] : []);
     const jobs = new Map();
     for (const row of [...(window.PerfNationalMetrics?.jobs || []), ...eligible, ...(source.job ? [source] : [])]) {
@@ -1462,28 +1491,32 @@
               )
               .join('') || '<p class="pa-note">本月暂无可接收此岗位方案的人员，可先保存草稿。</p>');
           };
+        const share = () => group().scope === regional ? (regionElectives ? 50 : 0) : (storeElectives ? 20 : 0);
         function drawRouting() {
           const target = q('[data-plan-routing]');
+          const g = group(), area = g.scope === regional, portion = area ? 50 : 20;
+          const assignee = area || isStoreLead(g) ? '大区总' : '1+N店长';
           if (localOwner) {
-            target.innerHTML = '<p class="pa-note">' + e(scopeLabel(source)) + ' · ' +
-              (c.role === regionManager ? '大区补充指标后下发' : '店长选配指标后下发') + '</p>';
+            target.innerHTML = '<p class="pa-note">' + e(scopeLabel(source)) + ' · 总部已确定 ' + (100-portion) +
+              '%。请从岗位指标中选配其余 ' + portion + '%，完成后向名单中的人员下发。</p>';
             return;
           }
-          if (group().scope === regional) {
-            const regions = unique(['全国', ...eligible.filter(x => x.scope === regional).map(x => x.org),org]);
-            target.innerHTML = field('方案适用范围', '<select name="planOrg">' + regions.map(x =>
-              '<option value="' + e(x) + '"' + (x === org ? ' selected' : '') + '>' + e(x === '全国' ? '全国共用' : x + '单独配置') + '</option>').join('') + '</select>') +
-              '<p class="pa-note">后台配置后，交由各接收人员所属的大区总补充并下发。</p>';
-            q('[name=planOrg]').onchange = ev => { org = ev.target.value; selectedPeople = null; drawRecipients(); };
-          } else {
-            target.innerHTML = '<p class="pa-note">全国共用 · 1+N 岗位方案</p>' +
-              '<label><input type="checkbox" name="storeElectives"' + (storeElectives ? ' checked' : '') +
-              '> 本方案含店长可选指标</label><p class="pa-note" data-issuer></p>';
-            const showIssuer = () => { q('[data-issuer]').textContent = storeElectives
-              ? '由店长选配指标后向本店员工下发。' : '由后台业务老师直接向方案覆盖的员工下发。'; };
-            showIssuer();
-            q('[name=storeElectives]').onchange = ev => { storeElectives = ev.target.checked; showIssuer(); };
-          }
+          const regions = unique(['全国', ...eligible.filter(x => x.scope === regional).map(x => x.org),org]);
+          const regionalSelect = area ? field('方案适用范围', '<select name="planOrg">' + regions.map(x =>
+            '<option value="' + e(x) + '"' + (x === org ? ' selected' : '') + '>' + e(x === '全国' ? '全国共用' : x + '单独配置') + '</option>').join('') + '</select>') :
+            '<p class="pa-note">1+N 岗位使用全国基础方案。</p>';
+          target.innerHTML = regionalSelect + '<label><input type="checkbox" name="localElectives"' + (share() ? ' checked' : '') +
+            '> 预留 ' + portion + '% 由' + assignee + '自主配置</label><p class="pa-note">' + (share()
+              ? '总部配置 ' + (100-portion) + '%，再由' + assignee + '补充 ' + portion + '% 并下发。'
+              : '总部配置全部指标后，由后台业务老师直接下发。') + '</p>';
+          if (area) q('[name=planOrg]').onchange = ev => { org = ev.target.value; selectedPeople = null; drawRecipients(); };
+          q('[name=localElectives]').onchange = ev => {
+            const oldBudget = 100 - share();
+            if (area) regionElectives = ev.target.checked; else storeElectives = ev.target.checked;
+            if (share()) items = items.filter(m => !isComprehensive(m));
+            resizeOtherWeights(oldBudget,100-share());
+            drawRouting(); draw();
+          };
         }
         function drawCommissions(selected = []) {
           const choices = commissionChoices();
@@ -1500,13 +1533,15 @@
         const fields = () => new Map(window.PerfMetricBindings.numberFields(c, group().biz).map(field => [field.key, field]));
         const drawTotal = () => {
           const total = pct(sum(items.filter(weighted)));
-          const remaining = pct(100 - total);
+          const target = localOwner ? 100 : 100 - share();
+          const remaining = pct(target - total);
           const label = remaining === 0 ? '已分配完成' : remaining > 0 ? '还需分配 ' + remaining + '%' : '需减少 ' + -remaining + '%';
           const summary = q('[data-total]');
           summary.hidden = !items.length;
           const included = items.some(isComprehensive);
           const breakdown = included ? '综合评价 20% ＋ 其他计权项 ' + pct(total - 20) + '%' : '';
-          summary.innerHTML = '权重合计 <strong>' + total + '%</strong><small>' + breakdown + '</small><span>' + label + '</span>';
+          const context = share() ? '总部固定 ' + (100-share()) + '% ＋ ' + (group().scope === regional || isStoreLead(group()) ? '大区' : '门店') + '自主 ' + share() + '%' : breakdown;
+          summary.innerHTML = (localOwner || !share() ? '权重合计' : '总部已分配') + ' <strong>' + total + '%</strong><small>' + context + '</small><span>' + label + '</span>';
         };
         const draw = () => {
           const rows = jobMetrics(group());
@@ -1515,9 +1550,10 @@
           const evaluation = items.find(isComprehensive) || allPolicies.find(isComprehensive);
           const inPlan = items.some(isComprehensive);
           const storeJob = group().scope === '一线（1+N）';
-          const owner = storeJob ? '1+N店长（总经理）' : '所属大区';
-          const evaluationName = storeJob ? '店长综合评价' : '大区综合评价';
+          const owner = storeJob && !isStoreLead(group()) ? '1+N店长（总经理）' : '所属大区';
+          const evaluationName = storeJob && !isStoreLead(group()) ? '店长综合评价' : '大区综合评价';
           const box = q('[data-evaluation]');
+          box.hidden = !localOwner && !inPlan;
           box.innerHTML = '<div><strong>个人综合评价' + (inPlan ? ' · 20%' : '') +
             '</strong><small>' + owner + '对每位员工评分' +
             (rows.some(managerScoreSource) ? '，' + (group().job === 'IDCC专员' ? 'D06 店长评分' : 'M24 店长评定系数') + '与本项共用一次评分' : '') +
@@ -1584,6 +1620,7 @@
           chosen = f.elements.group.value;
           org = '全国';
           storeElectives = false;
+          regionElectives = false;
           selectedPeople = null;
           items = [];
           refreshDraftMetrics();
@@ -1611,10 +1648,12 @@
               id: editing ? orig.id : id(),
               title: f.elements.title.value.trim(),
               biz: g.biz,
-              org: g.scope === regional ? org : '全国',
+              org: localOwner ? source.org : g.scope === regional ? org : '全国',
               areaOverride: localOwner ? !!source.areaOverride : g.scope === regional && org !== '全国',
               storeElectives: g.scope === storeScope && storeElectives,
-              workflowOwner: localOwner ? c.role : business,
+              regionElectives: g.scope === regional && regionElectives,
+              allocationVersion: 1,
+              workflowOwner: localOwner ? c.role : headquarters,
               handoffUnit: localOwner ? source.handoffUnit : '',
               headOfficeItems: localOwner ? source.headOfficeItems : [],
               scope: g.scope,
@@ -1680,7 +1719,7 @@
     for (const rec of p.people || []) {
       const person = c.visiblePeople.find(v => v.id === rec.id && grp(v) === grp(p));
       const unit = person && (next === regionManager ? person.org : person.store);
-      if (!unit || (next === regionManager && (!person.district || person.store || person.performanceOrgLevel !== '小区'))) {
+      if (!unit || (next === regionManager && !isStoreLead(p) && (!person.district || person.store || person.performanceOrgLevel !== '小区'))) {
         error = '接收人员的任职组织不完整，请先核对本月名册。';
         break;
       }
@@ -1688,9 +1727,14 @@
       buckets.get(unit).push(recipientSnapshot(person));
     }
     if (!buckets.size && !error) error = '请先选择本月接收人员。';
-    if (!p.metrics?.length && !error) error = '请先配置要交办的方案指标。';
+    if (!error) {
+      const fixed = (p.metrics || []).filter(weighted), quota = 100 - localShare(p);
+      if (!fixed.length || fixed.some(m => !num(m.weight) || +m.weight <= 0 || isComprehensive(m)) ||
+          Math.abs(sum(fixed) - quota) > 1e-7)
+        error = '请先将总部固定指标权重配足 ' + quota + '%，为接收方预留 ' + localShare(p) + '%。';
+    }
     if (!error && c.db.plans.some(v => v.id !== p.id && v.month === p.month && v.status === '草稿' &&
-      v.workflowOwner && v.workflowOwner !== business && v.people?.some(one => p.people.some(other => other.id === one.id)))) {
+      ownerOf(v) !== headquarters && v.people?.some(one => p.people.some(other => other.id === one.id)))) {
       error = '该岗位的接收人员已有方案正在办理，请先处理已有任务。';
     }
     const summary = table(['办理组织', '下一步', '接收人员'],
@@ -1718,11 +1762,12 @@
       plans.map((p) => {
         if (!canReleasePlan(c,p)) return '当前角色无权下发此方案';
         if (c.role === business && c.db.plans.some(v => v.month === p.month && v.status === '草稿' &&
-          ownerOf(v) !== business && v.people?.some(one => p.people.some(other => other.id === one.id)))) {
+          ownerOf(v) !== headquarters && v.people?.some(one => p.people.some(other => other.id === one.id)))) {
           return '该岗位的接收人员已有方案正在办理，请先处理已有任务。';
         }
         const priorIds = predecessors(p);
-        if (p.people.some((y) => !c.visiblePeople.some((x) => x.id === y.id && grp(x) === grp(p))))
+        const roster = c.role === regionManager && isStoreLead(p) ? c.planStoreLeads || [] : c.visiblePeople;
+        if (p.people.some((y) => !roster.some((x) => x.id === y.id && grp(x) === grp(p))))
           return '人员岗位或组织已变更，请重新选择接收人员。';
         if (
           c.db.plans.some(
@@ -1747,6 +1792,11 @@
               current.ruleRecord?.version !== m.ruleRecord?.version)
           )
             return m.name + '的适用规则已变更，请重新编辑草稿并保存。';
+        }
+        if (localShare(p) && p.allocationVersion) {
+          const fixedIds = new Set(p.headOfficeItems || []);
+          const fixed = p.metrics.filter(m => fixedIds.has(m.id) && weighted(m));
+          if (Math.abs(sum(fixed) - (100-localShare(p))) > 1e-7) return '总部固定部分权重与本次分配不一致。';
         }
         return checkPlan(p);
       });
@@ -1818,6 +1868,10 @@
       canRelease = all.some(p => canReleasePlan(c,p)),
       canEdit = canEditPlan(c);
     c.on('[data-p-new]', 'click', () => editPlan(c));
+    c.on('[data-p-trial]', 'click', (_, el) => {
+      const plan = find(el);
+      if (plan && [headquarters,business,regionManager,storeManager].includes(c.role)) window.PerfPlanTrial?.open(c,plan);
+    });
     c.on('[data-p-info]', 'click', (_, el) => planDetail(c, find(el)));
     c.on('[data-p-edit]', 'click', (_, el) => editPlan(c, find(el)));
     c.on('[data-p-issue]', 'click', (_, el) => issue(c, [find(el)]));
@@ -1887,6 +1941,9 @@
             `<span class="pa-badge ${p.status === '已下发' ? 'ok' : p.status === '草稿' ? 'warn' : ''}">${e(statusLabel(p))}</span>`,
             'V' + e(p.version),
             button('p-info', '查看', 'pa-link', p.id) +
+              (window.PerfPlanTrial && [headquarters,business,regionManager,storeManager].includes(c.role) && p.status !== '历史版本' &&
+                scoped(c,p).some(person => c.visiblePeople.some(visible => visible.id === person.id))
+                ? button('p-trial','历史试算','pa-link',p.id) : '') +
               (canEditPlan(c,p)
                 ? button('p-edit', p.status === '已下发' ? '修订' : c.role === regionManager ? '补充指标' : c.role === storeManager ? '选配指标' : '编辑', 'pa-link', p.id)
                 : '') +

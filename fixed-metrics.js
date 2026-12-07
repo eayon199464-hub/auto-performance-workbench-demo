@@ -55,6 +55,11 @@
       rule: ratios(), sample: [42, 50],
     })),
     {
+      id: 'fixed-market-delivery-rate', name: '区域交付完成率', ...scope('市场', regional, ['市场区域运营岗','区域市场总监','城市市场经理']),
+      definition: '演示取区域推荐指标「交付完成率」。按考核月汇总区域交付量，与当月区域交付目标比较，指标权重在岗位方案中分配。交付业务来源和目标版本待联调。',
+      inputs: [field('regionMarketDelivered','区域月度交付量','台','大数据 · 区域月度交付'),field('regionMarketDeliveryTarget','区域月度交付目标','台',targets)],
+      rule: ratios(), sample:[86,100],
+    }, {
       id: 'fixed-manual-evaluation', name: '综合行为评价', category: '行为评价', ...scope(common, common, []),
       definition: '按原型演示评分标准，评价办理人根据服务、协作及异常处理记录填写分值和依据，平台读取确认后的分数。',
       inputs: [manualField], manualScore: { min: 0, max: 100, base: null, criteria: '结合服务记录、协作记录及异常处理情况逐项说明评分依据。' },
@@ -132,13 +137,18 @@
     E004: { demoMarketActual: 42, demoMarketTarget: 50 },
     E121: { personDeliveredUnits: 54 },
   };
+  // Older demo receipts support replaying a new plan against raw facts from that month.
+  const priorReceipts = {
+    '2026-09': { E006: {sales_C01:1, sales_C02:2, sales_C03:1}, E101: {deliveryTimelyInvoices:12, deliveryMonthlyInvoices:18} },
+    '2026-10': { E006: {sales_C01:0, sales_C02:0, sales_C03:0}, E101: {deliveryTimelyInvoices:14, deliveryMonthlyInvoices:20} },
+  };
   function monthEnd(month) {
     const [year, n] = month.split('-').map(Number);
     return new Date(Date.UTC(year, n, 0)).toISOString().slice(0, 10);
   }
   function periodValues(month, person) {
     const actual = (bindings || root.PerfMetricBindings)?.values(month, person) || {};
-    return { ...(month === exampleMonth ? samplePeople[person.id] : {}), ...actual, periodEnd: monthEnd(month) };
+    return { ...(month === exampleMonth ? samplePeople[person.id] : priorReceipts[month]?.[person.id]), ...actual, periodEnd: monthEnd(month) };
   }
   const validNumber = v => (typeof v === 'number' || (typeof v === 'string' && !!v.trim())) && Number.isFinite(Number(v));
   function inputsFor(m, values, manual) {

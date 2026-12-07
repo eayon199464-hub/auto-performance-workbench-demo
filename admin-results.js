@@ -23,7 +23,11 @@
     const district = window.PerfAdmin?.isDistrictSubject?.(p);
     if (!front(p) && !district && !(p.scope === '区域中台' && m.category === penalty && !['区域总','区域负责人'].includes(p.job))) return null;
     if (m.category === penalty) return front(p) ? '1+N店长' : '后台业务老师';
-    if (m.category === behavior) return front(p) ? (window.PerfPlans.isComprehensive(m) ? '1+N店长' : '后台业务老师') : '区域总';
+    if (m.category === behavior) {
+      if (!front(p)) return '区域总';
+      if (!window.PerfPlans.isComprehensive(m)) return '后台业务老师';
+      return window.PerfPlans.isStoreLead?.(p) ? '区域总' : '1+N店长';
+    }
     return null;
   }
   const talkFor = (x,m) => {
@@ -150,6 +154,32 @@
     const fields = reading.inputs.filter(f => f.key !== 'periodEnd').map(f => ({ field:f, value:f.value }));
     return fields.length ? {subject:m.name, evidenceOnly:true, fields} : null;
   }
+  function workbookReading(m, x) {
+    const result = {status:'待取数', reason:'待大数据提供指标底数或同口径的计分结果'};
+    const training = window.PerfFixedPool.get('fixed-sales-training');
+    const parts = {
+      'sheet20261202/销售/产品专家/线上考试': ['线上考试', [0]],
+      'sheet20261202/销售/产品专家/视频检核': ['视频检核', [1,2]],
+    };
+    const part = parts[m.id];
+    if (!part) {
+      if (m.inputs?.includes('门店综合经营分')) result.reason = '经营分取自 FineBI，正态分布档位和比例待确认。';
+      return result;
+    }
+    const official = window.PerfNationalMetrics.forJob('销售', '一线（1+N）', '产品专家').find(metric => metric.id === m.id);
+    if (m.formula !== official?.formula) return {status:'待核对',reason:'本版本公式尚无对应的计分口径。'};
+    const evidence = window.PerfFixedPool.calculate(training, {month:x.period || x.pl.month, person:x.p, values:x.r.fixedInputs});
+    const inputs = part[1].map(i => evidence.inputs[i]);
+    if (inputs.some(f => !finite(f.value))) return {...result, reason:'缺少取值：' + inputs.filter(f=>!finite(f.value)).map(f=>f.label).join('、')};
+    if (inputs.some(f => !Number.isSafeInteger(+f.value) || +f.value < 0))
+      return {status:'待核对',reason:'培训次数须为非负整数。'};
+    const [first, second] = inputs.map(f=>Number(f.value));
+    if (part[0] === '视频检核' && second > first) return {status:'待核对',reason:'不合格次数超过视频抽检次数。'};
+    const rule = training.rule;
+    const coefficient = part[0] === '线上考试' ? Math.max(0,rule.examBase-rule.examDeduction*first) :
+      Math.max(0,rule.videoBase-rule.videoDeduction*second);
+    return {status:'已计算', actual:coefficient, coefficient, inputs};
+  }
   function compute(x, historical = false) {
     if (!x.pl) return { value: null, reason: '未下发方案', ds: [] };
     let total = 0,
@@ -212,8 +242,12 @@
         if (m.category === base || m.category === behavior) {
           if (!finite(m.weight) || +m.weight <= 0) throw Error('权重异常');
           weight += +m.weight;
-          if (m.workbookMetric) throw Error('待大数据提供该指标的计分结果');
-          if (m.fixedMetric) {
+          if (m.workbookMetric) {
+            const entry = workbookReading(m,x);
+            if (entry.status !== '已计算') throw Error(entry.reason);
+            input = entry.actual; score = entry.coefficient;
+            rules.push({subject:m.name, evidenceOnly:true, fields:entry.inputs.map(f=>({field:f,value:f.value}))});
+          } else if (m.fixedMetric) {
             if (fixedReading.status !== '已计算') throw Error(fixedReading.reason || fixedReading.status);
             score = fixedReading.coefficient;
           } else if (usesRule(m)) {
@@ -684,6 +718,7 @@
           delete x.r.calculationSnapshot;
           delete x.r.confirmed;
           delete x.r.published;
+          delete x.r.distribution;
         }
         save(c, x, z.ref + ' · ' + z.state + ' · ' + f.trace.trim());
       },
@@ -714,6 +749,120 @@
     );
     const matches = x => fields.every(([k, , get]) => !current[k] || current[k] === get(x));
     return {box, matches, data:input.filter(matches)};
+  }
+  const orgOf = p => p.scope === '区域中台' ? p.org : window.PerfAdmin.storeTitle(p);
+  const cohortKey = (month,p) => JSON.stringify(p.scope === '区域中台' ? [month,p.scope,p.org] :
+    [month,p.scope,p.org,window.PerfAdmin.storeTitle(p)]);
+  const exampleBands = [{label:'示例一档',ratio:20},{label:'示例二档',ratio:80}];
+  function quota(ratio,count) {
+    // Divide the exact decimal percentage before dropping the fractional headcount.
+    const [fraction, exp='0']=Number(ratio).toString().split('e');
+    const [whole, decimal='']=fraction.split('.');
+    const scale=decimal.length - Number(exp) + 2;
+    const numerator=BigInt(whole+decimal)*BigInt(count);
+    return Number(scale>=0 ? numerator / (10n**BigInt(scale)) : numerator * (10n**BigInt(-scale)));
+  }
+  function distributionPolicy(c,p) {
+    const policy=c.db.distributionPolicies?.[cohortKey(c.month,p)];
+    if (policy || p.scope==='区域中台') return policy;
+    // Older keys are safe only if they contain the same region and qualified store.
+    const title=window.PerfAdmin.storeTitle(p);
+    if (title && title===p.store) return c.db.distributionPolicies?.[JSON.stringify([c.month,p.scope,title])];
+  }
+  function validBands(policy) {
+    const bands=policy?.bands;
+    return Boolean(policy?.version) && Array.isArray(bands) && bands.length>0 &&
+      bands.every(b=>typeof b.label==='string' && b.label.trim() && finite(b.ratio) && +b.ratio>=0 && +b.ratio<=100) &&
+      new Set(bands.map(b=>b.label)).size===bands.length &&
+      Math.abs(bands.reduce((sum,b)=>sum+(+b.ratio),0)-100)<1e-7;
+  }
+  function quotaIssue(bands,rows,assignments) {
+    if (rows.some(x => !bands.some(b => b.label===assignments[x.key]))) return '请为每位人员选择档位。';
+    for (const b of bands) {
+      const actual=rows.filter(x=>assignments[x.key]===b.label).length, permitted=quota(b.ratio,rows.length);
+      if (actual>permitted) return b.label+'已选 '+actual+' 人，可用名额为 '+permitted+' 人。';
+    }
+    return '';
+  }
+  function calibrationSignature(rows) {
+    return JSON.stringify(rows.map(x=>[x.key,calc(x).value]).sort((a,b)=>a[0].localeCompare(b[0])));
+  }
+  function calibrationState(c,x,cohort) {
+    if (['已发布','已归档'].includes(x.r.state)) return x.r.distribution?.label || '历史已发布';
+    if (x.r.state==='待月结') return '待核对初算结果';
+    const policy=distributionPolicy(c,x.p);
+    if (!validBands(policy)) return '待提供组织分布规则';
+    if (!x.r.distribution || x.r.distribution.version!==policy.version) return '待组织校准';
+    const members=cohort || records(c).filter(row=>row.pl && cohortKey(c.month,row.p)===cohortKey(c.month,x.p));
+    return x.r.distribution.members===calibrationSignature(members) && x.r.distribution.bands===JSON.stringify(policy.bands) && x.r.distribution.initial===calc(x).value ? '已校准' : '待组织校准';
+  }
+  function calibrationDialog(c,g,raw) {
+    const first=g.xs[0], org=orgOf(first.p);
+    const all=raw.filter(x=>cohortKey(c.month,x.p)===cohortKey(c.month,first.p));
+    // Only the HQ result handler has the complete group roster. Local readers retain their existing scope.
+    const manage=c.role==='后台HRBP';
+    const visibleCount=all.length, title=first.p.scope==='区域中台'?'大区':'1+N 门店';
+    c.modal('组织结果校准 · '+org,
+      note(c.month+' · '+title+' · 当前范围 '+visibleCount+' 人') +
+      '<div data-calibration></div>', dialog=>{
+      const box=dialog.querySelector('[data-calibration]');
+      const policy=distributionPolicy(c,first.p);
+      let sample=false, sampleSize=5, assignments={};
+      function draw() {
+        const bands=sample ? exampleBands : validBands(policy) ? policy.bands : [];
+        const people=sample ? Array.from({length:sampleSize},(_,i)=>({key:'s'+i,name:'示例员工 '+(i+1),value:[1.2,1.1,1,1,0.9,0.9][i]}))
+          : all.map(x=>({key:x.key,name:x.p.name,value:calc(x).value,record:x}));
+        const remaining=bands.length?people.length-bands.reduce((n,b)=>n+quota(b.ratio,people.length),0):0;
+        const incomplete=!sample && all.some(x=>x.r.state==='待月结' || !finite(calc(x).value) || pending(x));
+        const hasLegacy=!sample && all.some(x=>['已发布','已归档'].includes(x.r.state) && !x.r.distribution);
+        const signed=!sample && all.every(x=>['已发布','已归档'].includes(x.r.state) || calibrationState(c,x,all)==='已校准');
+        const canAssign=!remaining && (sample || manage && bands.length>0 && !incomplete && !hasLegacy);
+        const notice=sample ? (remaining ? '6 人按 20% / 80% 向下取整后，两档名额为 1 人和 4 人。剩余 1 人如何分配档位，待业务确认。' : '请在 5 名示例员工中分配 1 个一档、4 个二档名额后校验。') :
+          !bands.length ? '本组织的正式档位及比例待业务提供。' :
+          remaining ? '向下取整后余 '+remaining+' 个名额，待确认余数归属。' :
+          hasLegacy ? '已有正式结果缺少当时的档位，请先核对历史分布。' :
+          incomplete ? '请先核对本组织全部初算结果，并办结在途更正。' : '';
+        box.innerHTML='<div class="pa-actions"><button type="button" data-sample>'+ (sample?'返回本组织':'试用校准示例')+'</button></div>'+
+          (sample ? field('示例人数','<select data-sample-size><option value="5"'+(sampleSize===5?' selected':'')+'>5 人</option><option value="6"'+(sampleSize===6?' selected':'')+'>6 人（有余数）</option></select>') : '')+
+          (notice?note(notice):'')+
+          (bands.length ? table(['档位','分布比例','名额（向下取整）','已分配'],bands.map(b=>[
+            e(b.label),fmt(b.ratio)+'%',quota(b.ratio,people.length),people.filter(p=>assignments[p.key]===b.label).length])):'')+
+          table(['员工','初算系数','办理状态','校准档位'],people.map((p,i)=>{
+            const frozen=p.record && ['已发布','已归档'].includes(p.record.r.state);
+            const selected=assignments[p.key] || '';
+            return [e(p.name),fmt(p.value),sample?'演练':e(p.record.r.state),canAssign && !frozen
+              ? '<select data-grade="'+i+'" aria-label="'+e(p.name)+'的校准档位"><option value="">请选择</option>'+
+                bands.map(b=>'<option value="'+e(b.label)+'"'+(b.label===selected?' selected':'')+'>'+e(b.label)+'</option>').join('')+'</select>'
+              : e(selected || '—')];
+          }))+
+          (canAssign?'<div class="pa-actions"><button type="button" class="pa-primary" data-confirm>'+ (sample?'校验示例分布':(signed?'保存本次校准':'确认组织校准'))+'</button></div>':'')+
+          '<p role="status" class="pa-note" data-message></p>';
+        box.querySelector('[data-sample]').onclick=()=>{sample=!sample;loadAssignments();draw();};
+        const sizePicker=box.querySelector('[data-sample-size]');
+        if(sizePicker) sizePicker.onchange=()=>{sampleSize=Number(sizePicker.value);loadAssignments();draw();};
+        box.querySelectorAll('[data-grade]').forEach(select=>select.onchange=()=>{
+          const idx=Number(select.dataset.grade);assignments[people[idx].key]=select.value;draw();
+          box.querySelector('[data-grade="'+idx+'"]')?.focus();
+        });
+        const confirm=box.querySelector('[data-confirm]');
+        if(confirm) confirm.onclick=()=>{
+          const message=box.querySelector('[data-message]'), issue=quotaIssue(bands,people,assignments);
+          if(issue) {message.textContent=issue;return;}
+          if(sample){message.textContent='校验通过。示例分布未写入本月绩效结果。';return;}
+          if(!manage || !validBands(distributionPolicy(c,first.p)))return;
+          const at=now(), members=calibrationSignature(all);
+          for(const x of all) if (x.r.state==='已核对') {
+            x.r.distribution={label:assignments[x.key],version:policy.version,bands:JSON.stringify(policy.bands),members,initial:calc(x).value,at,by:c.role};
+            x.r.log.unshift({at,role:c.role,text:'组织校准 · '+org+' · '+assignments[x.key]});
+          }
+          c.save();c.refresh();c.toast('已保存本组织的人员档位。');
+        };
+      }
+      function loadAssignments(){
+        assignments=sample?{}:Object.fromEntries(all.map(x=>[x.key,x.r.distribution?.label || '']));
+      }
+      loadAssignments();draw();
+    });
   }
   const stages = {
     settlement: ['待月结', '已核对', '月结核对'],
@@ -746,6 +895,7 @@
       x.r.state === from &&
       !pending(x) &&
       calc(x).value != null &&
+      (k !== 'publish' || calibrationState(c,x)==='已校准') &&
       (k !== 'archive' || !archiveWait(c, x));
     if (!eligible()) return;
     form(
@@ -920,6 +1070,7 @@
         delete x.r.calculationSnapshot;
         delete x.r.published;
         delete x.r.confirmed;
+        delete x.r.distribution;
         save(c, x, a.item + '申诉调整完成，待 HRBP 核对并重新发布：' + a.adjustment);
       });
   }
@@ -1063,6 +1214,7 @@
           a.reason ||
             `基础绩效与行为评价加权 ${fmt(a.total)}${a.fixedCoefficient != null ? '，保护固定系数 ' + fmt(a.fixedCoefficient) : ''}${a.minimum != null ? '，保护下限 ' + fmt(a.minimum) : ''}，扣减系数 ${fmt(a.debit)}。`,
         ) +
+        (x.r.distribution && ['已发布','已归档','已核对'].includes(x.r.state) ? note('校准档位：'+x.r.distribution.label+' · '+x.r.distribution.at) : '') +
         metricTable(c, x, mode === 'tracking') +
         ruleDetail(c, x, a, mode);
     } else {
@@ -1108,7 +1260,7 @@
     if (manage && s !== '已归档') {
       const k = Object.keys(stages).find((k) => stages[k][0] === s);
       if (k) {
-        const waiting = k === 'archive' ? archiveWait(c, x) : '';
+        const waiting = k === 'archive' ? archiveWait(c, x) : k === 'publish' && calibrationState(c,x)!=='已校准' ? calibrationState(c,x)+'，请在组织结果页办理。' : '';
         content +=
           note(
             pending(x)
@@ -1154,12 +1306,13 @@
       return {...x, result, status: x.pl ? result.reason || '已取数' : '未下发方案'};
     }),
       f = filtered(c, 'tracking', raw, [
-        ...(['后台HRBP','后台业务老师'].includes(c.role) ? [['store','门店',x=>x.p.store]] : []),
+        ['job','岗位',x=>x.p.job],
+        ...(['后台HRBP','后台业务老师'].includes(c.role) ? [['store','门店',x=>x.p.store && window.PerfAdmin.storeTitle(x.p)]] : []),
         ['status', '办理状态', (x) => x.status],
       ]);
     const personal = ['小区','1线员工'].includes(c.role);
     const groupTitle = c.role === '区域总' ? '所属小区' : '区域 / 门店';
-    const group = x => c.role === '区域总' ? x.p.district : x.p.store || x.p.org;
+    const group = x => c.role === '区域总' ? x.p.district : orgOf(x.p);
     const complete = f.data.filter(x => finite(x.result.value));
     const distribution = new Map();
     for (const x of complete) {
@@ -1220,7 +1373,17 @@
       )
     );
   }
+  function evaluationContext(c) {
+    if (c.role !== '区域总' || !c.planStoreLeads?.length) return c;
+    const assigned = c.planStoreLeads.filter(person => {
+      const plan = window.PerfPlans.forPerson(c.db,c.month,person.id,c);
+      return plan && plan.handoffUnit === person.org && plan.releasedBy === c.role &&
+        plan.metrics.some(m => window.PerfPlans.isComprehensive(m));
+    });
+    return assigned.length ? {...c,visiblePeople:[...c.visiblePeople,...assigned]} : c;
+  }
   function tasks(c) {
+    c = evaluationContext(c);
     let rows = records(c)
       .filter((x) => x.pl)
       .flatMap((x) =>
@@ -1253,7 +1416,7 @@
         const t = completed(x,x.m);
         return [
           x.p.name,
-          c.role === '区域总' ? x.p.district : x.p.store || x.p.org,
+          c.role === '区域总' ? x.p.district : orgOf(x.p),
           x.m.name,
           x.m.category === behavior ? fmt(x.m.weight) + '%' : '不计权重',
           taskOwner(x.p,x.m) === '1+N店长' ? '1+N店长（总经理）' : taskOwner(x.p,x.m) || assignPending,
@@ -1266,7 +1429,7 @@
       card(
         '综合评价与扣罚',
         note(({
-          '区域总':'评定所辖小区区域中台员工的综合评价（20%）。',
+          '区域总':'评定所辖小区人员的综合评价，以及由本大区负责的 1+N 店长本人综合评价。',
           '1+N店长':'方案包含综合评价时，由店长为本店员工评分。拟扣罚时，店长先与员工谈话，登记双方确认的结论，再确认扣罚。',
           '后台业务老师':'确认区域中台扣罚事项。员工的指标申诉可在「绩效结果管理」办理。',
         }[c.role] || '门店综合评价由店长评分，区域中台综合评价由所属大区评分。门店扣罚由店长（1+N总经理）确认，区域中台扣罚由后台业务部门确认。') + ' 办理时间：' + c.windowText('evaluation')) +
@@ -1321,20 +1484,24 @@
       f = filtered(c, 'results', raw, [['state', '结果状态', (x) => x.status]]),
       groups = new Map();
     for (const x of f.data) {
-      const org = districtView ? x.p.district : x.p.scope === '区域中台' ? x.p.org : x.p.store;
+      const org = districtView ? x.p.district : orgOf(x.p);
       if (!org) continue;
-      const key = x.p.scope + '|' + org;
+      const key = districtView ? JSON.stringify([x.p.org,x.p.district]) : cohortKey(c.month,x.p);
       if (!groups.has(key)) groups.set(key, { scope: x.p.scope, title: org, xs: [] });
       groups.get(key).xs.push(x);
     }
     const gs = [...groups.values()];
+    if (c.role === '后台HRBP') c.on('[data-pr-calibrate]', 'click', (_,el) => {
+      const group=gs[Number(el.dataset.prCalibrate)];
+      if (group) calibrationDialog(c,group,raw);
+    });
     c.on('[data-pr-org]', 'click', (_, el) => {
       const g = gs[+el.dataset.prOrg];
       if (!g) return;
       c.modal(
         '人员结果 · ' + g.title,
         table(
-          ['姓名', '岗位', '绩效系数', '扣罚金额（元）', '办理状态', '操作'],
+          ['姓名', '岗位', '绩效系数', '扣罚金额（元）', '办理状态','校准档位', '操作'],
           g.xs.map((x) => {
             const a = calc(x);
             return [
@@ -1342,7 +1509,7 @@
               e(x.p.job),
               fmt(a.value),
               fmt(a.amount),
-              e(x.r.state),
+              e(x.r.state), e(x.r.distribution?.label || '—'),
               btn('person', x.p.id, '查看明细'),
             ];
           }),
@@ -1406,7 +1573,7 @@
         note('系数区间和扣罚合计仅统计已核对、已发布或已归档人员。') +
           table(
             [...hs, '操作'],
-            rows.map((row, i) => [...row.map(e), btn('org', i, '查看人员结果')]),
+            rows.map((row, i) => [...row.map(e), btn('org', i, '查看人员结果')+(c.role==='后台HRBP' ? ' '+btn('calibrate',i,'组织校准') : '')]),
           ),
         exportButton,
       )
@@ -1477,17 +1644,119 @@
           )
         : '');
   }
+  function priorMonth(value, offset) {
+    const [year, month] = value.split('-').map(Number);
+    return new Date(Date.UTC(year, month-1-offset, 1)).toISOString().slice(0,7);
+  }
+  function trialRows(c, plan, months) {
+    const visibleIds=new Set(c.visiblePeople.map(p=>p.id));
+    const recipients = new Set((plan.people || []).map(p => p.id).filter(id => visibleIds.has(id)));
+    const matchesJob = p => (window.PerfNationalMetrics.canonicalJob(p.job) === window.PerfNationalMetrics.canonicalJob(plan.job)) &&
+      p.scope === plan.scope && window.PerfNationalMetrics.canonicalBiz(p.biz,p.scope,p.job) === plan.biz;
+    return months.flatMap(month => {
+      const people = c.historyPeople(month).filter(p => recipients.has(p.id) && matchesJob(p) &&
+        (!plan.areaOverride || p.org === plan.org) && (!plan.handoffUnit || [p.org,window.PerfAdmin.storeTitle(p)].includes(plan.handoffUnit) ||
+          plan.handoffUnit===p.store && plan.people?.some(r=>r.id===p.id && r.org===p.org)));
+      if (!people.length) return [{month, note:'当月无符合此方案的可见任职人员'}];
+      return people.map(p => {
+        const oldPlan = window.PerfPlans.forPerson(c.db,month,p.id);
+        const old = oldPlan && c.db.resultCases?.[JSON.stringify([month,oldPlan.id,oldPlan.version || 1,p.id])];
+        // Reuse a manual decision or simple metric reading only for an identical source metric and version.
+        const compatibleIds = new Set((oldPlan?.metrics || []).filter(prev => plan.metrics.some(current =>
+          current.id === prev.id && current.version === prev.version && current.formula === prev.formula)).map(m=>m.id));
+        const compatibleValues = obj => Object.fromEntries(Object.entries(obj || {}).filter(([key]) => compatibleIds.has(key)));
+        let fixedInputs;
+        if (old?.fixedInputs) {
+          // A prior plan may have saved only its own corrections. New metrics still get that month's source fields.
+          fixedInputs={};
+          const requested=plan.metrics.filter(m=>m.fixedMetric);
+          if (plan.metrics.some(m=>m.workbookMetric)) requested.push(window.PerfFixedPool.get('fixed-sales-training'));
+          for (const metric of requested) {
+            const reading=window.PerfFixedPool.calculate(metric,{month,person:p});
+            for (const field of reading.inputs) fixedInputs[field.key]=field.value;
+          }
+          Object.assign(fixedInputs,old.fixedInputs);
+        }
+        const r = {state:'待月结',manual:compatibleValues(old?.manual),values:compatibleValues(old?.values),
+          fixedInputs, penaltyTalks:old?.penaltyTalks, appeals:[],changes:[],log:[]};
+        const calculated = compute({p,pl:plan,r,period:month});
+        const previous = ['已发布','已归档'].includes(old?.state) ? old.calculationSnapshot?.value : null;
+        return {month,p,calculated,previous};
+      });
+    });
+  }
+  function openTrial(c,plan) {
+    if (!plan || !['后台HRBP','后台业务老师','区域总','1+N店长'].includes(c.role)) return;
+    const people = (plan.people || []).filter(p => c.visiblePeople.some(current => current.id === p.id));
+    if (!people.length) { c.toast('当前权限范围内没有可试算的方案人员。'); return; }
+    const example = [1,2,3].map(n => priorMonth(plan.month,n));
+    c.modal('历史试算 · '+plan.title,
+      note('用当前方案的指标和权重重算所选历史月。已有正式结果可逐月对照；缺少业务底数或评价记录时显示缺项。') +
+      '<form data-trial-form><fieldset><legend>历史月份</legend><div class="pa-actions" data-trial-months></div></fieldset>'+
+      '<div class="pa-actions"><input type="month" aria-label="其他历史月份" data-trial-other max="'+e(example[0])+'">'+
+      '<button type="button" data-trial-add>添加月份</button><button class="pa-primary" type="submit">开始试算</button></div>'+
+      '<p class="pa-note" role="status"></p></form><div data-trial-report></div>',
+      dialog => {
+        const container = dialog.querySelector('[data-trial-months]'), picker = dialog.querySelector('[data-trial-other]'),
+          status = dialog.querySelector('[role=status]'), report = dialog.querySelector('[data-trial-report]');
+        const valid = month => /^\d{4}-(0[1-9]|1[0-2])$/.test(month) && month < plan.month;
+        const add = (month,checked) => {
+          const found = [...container.querySelectorAll('input')].find(el => el.value === month);
+          if (found) { found.checked=checked; return; }
+          const box=document.createElement('input'), label=document.createElement('label');
+          box.type='checkbox'; box.value=month; box.checked=checked; label.append(box,' '+month); container.append(label);
+        };
+        example.forEach((month,i)=>add(month,i===0));
+        function reset() {report.replaceChildren(); status.textContent='';}
+        container.onchange = reset;
+        dialog.querySelector('[data-trial-add]').onclick=() => {
+          if (!valid(picker.value)) {status.textContent='请选择方案考核月之前的月份。';return;}
+          add(picker.value,true);picker.value='';reset();
+        };
+        dialog.querySelector('form').onsubmit=ev => {
+          ev.preventDefault();
+          const months=[...container.querySelectorAll(':checked')].map(el=>el.value).filter(valid).sort();
+          if (!months.length) {reset();status.textContent='请至少选择一个历史月。';return;}
+          const rows = trialRows(c,plan,months);
+          const done = rows.filter(row=>finite(row.calculated?.value));
+          status.textContent='已按月试算 '+months.length+' 个月，得到 '+done.length+' 条完整结果。';
+          const distribution = months.flatMap(month=>{
+            const complete=done.filter(row=>row.month===month);
+            const counts=new Map();
+            for (const row of complete) {
+              const value=fmt(row.calculated.value);
+              counts.set(value, (counts.get(value)||0)+1);
+            }
+            if (!counts.size) return [[e(month),'—','0','—']];
+            return [...counts].sort((a,b)=>Number(a[0])-Number(b[0])).map(([value,count])=>
+              [e(month),e(value),count,(100*count/complete.length).toFixed(1)+'%']);
+          });
+          report.innerHTML='<details><summary>逐月查看试算系数分布</summary>'+
+            table(['历史月份','试算系数','人数','占本月完整结果'],distribution)+'</details>'+
+            table(['历史月份','员工','原正式系数','新方案试算系数','指标计算明细'],rows.map(row=>{
+            if (!row.p) return [e(row.month),'—','—','—',e(row.note)];
+            const a=row.calculated;
+            const details='<details><summary>'+e(a.reason || '查看指标')+'</summary>'+
+              table(['指标','权重','试算系数','取数 / 计分情况'], a.ds.map(d=>[e(d.m.name),fmt(d.m.weight)+'%',fmt(d.score),e(d.msg)]))+'</details>';
+            return [e(row.month),e(row.p.name),fmt(row.previous),fmt(a.value),details];
+          }));
+        };
+      });
+  }
+  window.PerfPlanTrial = {open:openTrial};
   Object.assign(pages, { tracking, tasks, results, mine });
   window.PerfResultsAdmin = {
     calculate: calc,
     counts: (c) => {
       const xs = records(c).filter((x) => x.pl);
+      const taskScope = evaluationContext(c);
+      const taskRows = taskScope === c ? xs : records(taskScope).filter(x => x.pl);
       return {
-        pendingTasks: xs.filter(x => !locked(x)).reduce(
+        pendingTasks: taskRows.filter(x => !locked(x)).reduce(
           (n, x) =>
             n +
             [...x.pl.metrics, ...(calc(x).rules || []).map((z) => z.task).filter(Boolean)].filter(
-              (m) => taskAction(c,x,m) && !completed(x,m),
+              (m) => taskAction(taskScope,x,m) && !completed(x,m),
             ).length,
           0,
         ),

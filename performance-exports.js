@@ -4,14 +4,14 @@
   const monthly = /^\d{4}-(0[1-9]|1[0-2])$/;
   const resultHeaders = district => [
     '考核月份', '层级', district ? '所属小区' : '区域 / 门店', '工号', '姓名', '岗位',
-    '最终绩效系数', '扣罚金额（元）', '办理状态',
+    '最终绩效系数', '扣罚金额（元）', '办理状态', '校准档位',
   ];
   function resultRows(month, district, rows, calculate) {
     return rows.map(x => {
       const result = calculate(x);
       return [month, district ? '小区' : x.p.scope === '区域中台' ? '区域' : '门店',
-        district ? x.p.district : x.p.store || x.p.org, x.p.id, x.p.name, x.p.job,
-        result.value ?? null, result.amount ?? null, x.r.state];
+        district ? x.p.district : x.p.scope === '区域中台' ? x.p.org : window.PerfAdmin.storeTitle(x.p), x.p.id, x.p.name, x.p.job,
+        result.value ?? null, result.amount ?? null, x.r.state, x.r.distribution?.label ?? null];
     });
   }
   async function excel(name, heads, rows) {
