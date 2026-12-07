@@ -134,5 +134,16 @@
       note: rule.note || ''
     }));
   }
-  window.PerfNationalMetrics = {jobs, forJob, canonicalJob, canonicalBiz};
+  const catalogue = rules.map((rule, index) => {
+    const managerScore = rule.inputs.some(name => ['店长评分', '店长评定系数'].includes(name));
+    const category = managerScore ? '行为评价' : ({'扣罚规则':'扣罚项','保护规则':'保护机制','汇总规则':'汇总规则'})[rule.kind] || '基础绩效';
+    const description = rule.note || (rule.inputs.length ? '按岗位清单取用' + rule.inputs.join('、') + '。' : '按该岗位考核清单的计分口径执行。');
+    return {
+      id: 'job-policy-' + index, name:rule.name, formula:rule.formula,
+      definition: managerScore ? description + ' 本项引用方案选配的 20% 综合评价，同一评分只计一次。' : description,
+      category, scope:frontline, jobs:rule.roles,
+      biz: rule.roles.every(job => mediaJobs.includes(job)) ? canonicalBiz(rule.biz, frontline, rule.roles[0]) : rule.biz,
+    };
+  });
+  window.PerfNationalMetrics = {jobs, forJob, canonicalJob, canonicalBiz, catalogue};
 })();

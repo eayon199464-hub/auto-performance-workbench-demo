@@ -16,13 +16,10 @@
       ['适用范围', scope],
     ];
     c.modal('指标详情 · ' + metric.name,
-      (metric.category === '提成' ? '' : window.PerfMetricMode.controls()) + '<div class="pa-fixed-detail"><div class="pa-scroll"><table class="pa-table">' +
+      '<div class="pa-fixed-detail"><div class="pa-scroll"><table class="pa-table">' +
       '<thead><tr><th scope="col">口径项</th><th scope="col">说明</th></tr></thead><tbody>' +
       rows.map(([label, value]) => '<tr><td>' + label + '</td><td>' + c.esc(value) + '</td></tr>').join('') +
-      '</tbody></table></div></div>', dialog => {
-        const switcher = dialog.querySelector('[data-pool-mode]:enabled');
-        if (switcher) switcher.onclick = () => window.PerfMetricMode.switchMode(c, metric.id);
-      });
+      '</tbody></table></div></div>');
   }
 
   window.PerfFixedPoolUI = {show};

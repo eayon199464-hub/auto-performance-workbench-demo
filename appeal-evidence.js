@@ -4,6 +4,7 @@
 
   const dbName = 'performance-appeal-evidence';
   const fileStore = 'files';
+  const attachmentLimit = 10;
   const extensions = {
     pdf: 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -210,7 +211,7 @@
     input.type = 'file';
     input.multiple = true;
     input.accept = accept;
-    const help = element('p', '可同时选择文档、照片和视频，提交前可预览或移除。', 'pa-note');
+    const help = element('p', '支持文档、JPG / PNG 图片和 MP4 等视频，每条申诉最多 10 个附件。', 'pa-note');
     const list = element('div');
     const status = element('p', '', 'pa-note');
     status.setAttribute('role', 'status');
@@ -229,14 +230,20 @@
     }
     input.onchange = () => {
       const rejected = [];
+      const overflow = [];
       for (const file of input.files) {
         const type = fileType(file.name);
         if (!type) { rejected.push(file.name); continue; }
+        if (entries.length >= attachmentLimit) { overflow.push(file.name); continue; }
         entries.push({file,meta:{id: crypto.randomUUID(), name: file.name, type, size: file.size}});
       }
       input.value = '';
       draw();
-      notify(rejected.length ? '以下文件格式暂不支持：' + rejected.join('、') : '');
+      notify([
+        '已选择 ' + entries.length + ' / ' + attachmentLimit + ' 个附件。',
+        overflow.length ? '已达到上限，未添加：' + overflow.join('、') : '',
+        rejected.length ? '格式暂不支持：' + rejected.join('、') : '',
+      ].filter(Boolean).join(' '));
     };
     return {
       async save() {

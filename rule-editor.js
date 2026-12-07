@@ -724,18 +724,9 @@
       } else return;
       if (redraw && !ds.reBind && !ds.reVal && !ds.reList && !('reJob' in ds)) draw();
     };
-    const switcher = arg.compareMetric ? window.PerfMetricMode.controls() : '';
-    c.modal(metricId ? '指标计分规则' : '全局规则配置', switcher + '<div class="re-root"></div>', (d) => {
+    c.modal(metricId ? '指标计分规则' : '全局规则配置', '<div class="re-root"></div>', (d) => {
       panel = d.querySelector('.re-root');
       draw();
-      if (arg.compareMetric) {
-        const opened = JSON.stringify(r);
-        d.querySelector('[data-pool-mode]:enabled').onclick = () => {
-          if (saving) return;
-          if (JSON.stringify(r) !== opened && !window.confirm('尚有未保存的公式修改。放弃修改并切换到固定公式？')) return;
-          window.PerfMetricMode.switchMode(c, arg.compareMetric);
-        };
-      }
       panel.oninput = (ev) => update(ev.target);
       panel.onchange = (ev) => update(ev.target, true);
       panel.onclick = async (ev) => {

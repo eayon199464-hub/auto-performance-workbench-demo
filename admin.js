@@ -16,7 +16,7 @@
   };
   const scopes = {
     后台HRBP: ['home', 'library', 'plans', 'tracking', 'tasks', 'results', 'calendar'],
-    后台业务老师: ['home', 'tracking', 'tasks', 'results'],
+    后台业务老师: ['home', 'library', 'plans', 'tracking', 'tasks', 'results'],
     区域总: ['home', 'plans', 'tracking', 'tasks', 'results'],
     '1+N店长': ['home', 'plans', 'tracking', 'tasks', 'results'],
     小区: ['home', 'mine', 'plans', 'tracking', 'results'],
@@ -179,10 +179,38 @@
     setTimeout(() => el.remove(), 4200);
   }
   function roster(month) {
-    return window.pfRoster(month).map((person) => {
+    const people = window.pfRoster(month).map((person) => {
       const region = typeof person.org === 'string' ? person.org.replace(/大区$/, '') : '';
       return { ...person, district: person.district ?? (person.store && region ? region + '一区' : '') };
     });
+    if (window.SalesRuleCatalog) {
+      const store = '华东大区 · 销售评审店';
+      const jobs = ['全功能总经理', '空间店长', '展厅店长', '全功能销售总监', '销售主管', '产品专家'];
+      jobs.forEach((job, index) =>
+        people.push({
+          id: 'E09' + (index + 1),
+          name: '示例' + job,
+          job,
+          biz: '销售',
+          scope: '一线（1+N）',
+          org: '华东大区',
+          district: '华东一区',
+          store,
+          teamId: store + ' · 销售一组',
+        }),
+      );
+    }
+    if (month === '2026-11') {
+      people.push({
+        id:'E124', name:'兼岗示例员工', primaryJob:'销售主管', concurrentJob:'产品专家',
+        biz:'销售', scope:'一线（1+N）', org:'华东大区', district:'华东一区', store:'华东大区 · 示范一店',
+      });
+    }
+    return people.map(person => ({
+      ...person,
+      job: person.concurrentJob || person.job,
+      appointmentSource: '组织中台',
+    }));
   }
   function isDistrictSubject(person) {
     return Boolean(person?.id) && person.scope === '区域中台' && person.performanceOrgLevel === '小区' &&
@@ -405,10 +433,11 @@
   }
   function demoDirectory(ctx) {
     const month = ctx.month;
-    const performanceRoles = {library:'hrbp',plans:'hrbp',tracking:'region',tasks:'business',results:'hrbp',calendar:'hrbp',mine:'employee'};
+    const performanceRoles = {library:'business',plans:'business',tracking:'region',tasks:'business',results:'hrbp',calendar:'hrbp',mine:'employee'};
     const links = Object.entries(performanceRoles).map(([key,role]) =>
       demoLink({name:key === 'library' ? '绩效指标池' : menus[key],href:'#' + pathname(key)},role,month));
-    links.push(demoLink({name:'门店综合评价、谈话与扣罚确认',href:'#performance/tasks'},'store',month),
+    links.push(demoLink({name:'大区补充与下发方案',href:'#performance/jobs'},'region',month),
+      demoLink({name:'门店综合评价、谈话与扣罚确认',href:'#performance/tasks'},'store',month),
       demoLink({name:'小区人员综合评价',href:'#performance/tasks'},'region',month));
     const main = {id:'performance', title:'绩效管理', links};
     const external = (role,slug) => session.options.workbenchModules(month,role,true).map(module =>
@@ -416,7 +445,8 @@
     const operations = external(demoRoles.business, 'business');
     const commission = operations.find(module => module.id === 'commission');
     commission.links.unshift(demoLink({name:'提成指标池',href:commissionCatalogueHref},'hrbp',month),
-      demoLink({name:'随岗位方案下发提成',href:'#' + pathname('plans')},'hrbp',month));
+      demoLink({name:'随岗位方案下发提成',href:'#' + pathname('plans')},'business',month),
+      demoLink({name:'整车提成与业务线占比',href:'#commission/vehicles'},'hrbp',month));
     const expenses = external(demoRoles.hrbp, 'hrbp').filter(module => module.id === 'expense');
     const modules = [main,commission,...expenses,...operations.filter(module => module.id === 'incentives')];
     return window.WorkbenchHome.render({month,modules,scope:'打开入口即切换至所示演示角色',
@@ -542,14 +572,8 @@
       '</div></main></div>'
     );
   }
-  function refresh() {
-    if (!session.root || !isAdminRoute(location.hash.slice(1))) return;
-    close(false);
-    load();
-    const db = session.db,
-      month = session.month,
-      role = session.role,
-      root = session.root;
+  function monthContext(month) {
+    const db = session.db;
     const people = roster(month);
     if (fixedPool) {
       people.push({
@@ -558,12 +582,25 @@
       });
     }
     const examples = month === '2026-11' && people.some(p => p.id === 'E011') ? window.PerfPlans.workflowExamples() : [];
-    const visiblePeople = people.concat(examples).filter(visible);
-    const firstVisit = !db.planMonths?.[month];
-    window.PerfPlans.init(db, people.concat(examples), month);
-    const seededWorkflow = examples.length && window.PerfPlans.seedWorkflow(db, examples, month);
     people.push(...examples);
-    if (firstVisit || seededWorkflow) save();
+    const visiblePeople = people.filter(visible);
+    const firstVisit = !db.planMonths?.[month];
+    const reassignedDrafts = window.PerfPlans.init(db, people, month);
+    const seededWorkflow = examples.length && window.PerfPlans.seedWorkflow(db, examples, month);
+    if (firstVisit || seededWorkflow || reassignedDrafts) save();
+    return {
+      month, visiblePeople,
+      people: ['后台HRBP', '后台业务老师'].includes(session.role) ? people : visiblePeople,
+      isOpen: (stage, at = month) => isOpen(stage, at),
+      hasEnded: (stage, at = month) => hasEnded(stage, at),
+      windowText: (stage, at = month) => windowText(stage, at),
+    };
+  }
+  function refresh() {
+    if (!session.root || !isAdminRoute(location.hash.slice(1))) return;
+    close(false);
+    load();
+    const db = session.db, month = session.month, role = session.role, root = session.root;
     const bindings = [];
     const ctx = {
       db,
@@ -576,8 +613,11 @@
         history.replaceState(null, '', '#' + workspacePath('library'));
       },
       root,
-      people: role === '区域总' ? visiblePeople : people,
-      visiblePeople,
+      ...monthContext(month),
+      forMonth(at) {
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(at)) throw new Error('请选择有效的考核月份。');
+        return at === month ? ctx : {...ctx, ...monthContext(at)};
+      },
       canSeePerson: visible,
       planNoticeId: session.planNoticeId,
       esc,
@@ -588,9 +628,6 @@
       go,
       csv,
       refresh,
-      isOpen,
-      hasEnded,
-      windowText,
       toast,
       changeMonth,
       on(selector, event, fn) {

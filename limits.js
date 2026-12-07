@@ -1,1 +1,39 @@
-(()=>{const draft=new Map(),defaults=new Map();const id=(m,s)=>JSON.stringify([m,s]);window.perfCap=(month,series,base)=>{defaults.set(id(month,series),base);return draft.has(id(month,series))?draft.get(id(month,series)):base};window.limitEditor=(c)=>c.role!=='总部管理者'?'':`<div class="panel" style="margin:12px 0 20px;padding:15px 20px"><div class="panelhead" style="margin:0"><div><b>单车提成上限设置</b><p class="muted">按考核月和车系试调上限，可立即查看预警变化。</p></div><button type="button" id="openCap">试调上限</button></div></div>`;document.addEventListener('click',e=>{if(!e.target.closest('#openCap'))return;const month=document.querySelector('[data-filter=month]').value;const series=[...defaults.keys()].map(x=>JSON.parse(x)).filter(([m])=>m===month).map(x=>x[1]);if(!series.length)return;const d=document.createElement('dialog');d.style.cssText='border:1px solid #c8d9d4;border-radius:14px;padding:24px;width:min(410px,92vw)';d.innerHTML='<form><h2>试调单车上限</h2><p class="muted" style="margin:8px 0 16px">仅用于当前预览。只影响所选月份、车系的预警，不改动已核定提成。</p><label>车系 <select name="series"></select></label><label style="display:block;margin:12px 0 20px">单车上限（元） <input name="cap" type="number" min="0" step="0.01" required></label><button type="button" name="cancel">取消</button> <button>应用到演示</button></form>';document.body.append(d);const f=d.querySelector('form');series.forEach(s=>f.series.add(new Option(s,s)));const val=()=>{const k=id(month,f.series.value);f.cap.value=(draft.has(k)?draft.get(k):defaults.get(k))??''};f.series.onchange=val;val();f.cancel.onclick=()=>d.close();f.onsubmit=e=>{e.preventDefault();draft.set(id(month,f.series.value),Number(f.cap.value));d.close();window.portalNavigate('commission')};d.onclose=()=>d.remove();d.showModal()})})();
+(() => {
+  const overrides = new Map();
+  const seriesLimits = new Map([['A车系', 3500], ['B车系', null]]);
+  const key = (month, series) => JSON.stringify([month, series]);
+  window.perfCap = (month, series, base) => {
+    const id = key(month, series);
+    return overrides.has(id) ? overrides.get(id) : base;
+  };
+  window.limitEditor = ctx => ctx.role !== '总部管理者' ? '' :
+    '<div class="panel" style="margin:12px 0 20px;padding:15px 20px">' +
+    '<div class="panelhead" style="margin:0"><div><b>车系提成上限试调</b><p class="muted">仅供本次演示使用。</p></div>' +
+    '<button type="button" id="openCap">试调上限</button></div></div>';
+  document.addEventListener('click', e => {
+    if (!e.target.closest('#openCap')) return;
+    const month = document.querySelector('[data-filter=month]')?.value;
+    if (!month) return;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'mDialog';
+    dialog.innerHTML = '<form class="mForm"><h2>试调车系提成上限</h2><p class="muted">仅调整当前月份的演示提醒阈值。</p>' +
+      '<label>车系<select name="series"></select></label><label>上限（元/台）<input name="cap" type="number" min="0" step="0.01" required></label>' +
+      '<div class="mActions"><button type="button" name="cancel">取消</button><button>应用到演示</button></div></form>';
+    document.body.append(dialog);
+    const form = dialog.querySelector('form');
+    for (const series of seriesLimits.keys()) form.series.add(new Option(series, series));
+    const load = () => { form.cap.value = window.perfCap(month, form.series.value, seriesLimits.get(form.series.value)) ?? ''; };
+    load();
+    form.series.onchange = load;
+    form.cancel.onclick = () => dialog.close();
+    form.onsubmit = event => {
+      event.preventDefault();
+      overrides.set(key(month, form.series.value), Number(form.cap.value));
+      const trigger = document.getElementById('openCap');
+      if (trigger) trigger.textContent = '已应用 · 再次试调';
+      dialog.close();
+    };
+    dialog.onclose = () => dialog.remove();
+    dialog.showModal();
+  });
+})();

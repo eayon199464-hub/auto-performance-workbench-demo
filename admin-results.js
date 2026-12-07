@@ -58,8 +58,9 @@
     memo = (n) => `<textarea name="${n}" rows="3" maxlength="1500" required></textarea>`;
   const scoped = (c) => c.visiblePeople.filter((p) =>
       !['小区', '1线员工'].includes(c.role) || p.id === window.PFIdentity?.employeeId()),
-    records = (c) =>
-      scoped(c).map((p) => {
+    records = (c) => {
+      let archived = false;
+      const result = scoped(c).map((p) => {
         const pl = window.PerfPlans.forPerson(c.db, c.month, p.id, c);
         if (!pl) return { p };
         const key = JSON.stringify([c.month, pl.id, pl.version || 1, p.id]);
@@ -114,8 +115,12 @@
           const inputs = fixedInputRule(item.m, item.fixedReading);
           if (inputs) (snapshot.rules ||= []).push(inputs);
         }
+        if (autoArchiveRegional(c, x)) archived = true;
         return x;
       });
+      if (archived) c.save();
+      return result;
+    };
   const byId = (c, id) => records(c).find((x) => x.p.id === id && x.pl),
     locked = (x) => x.r.state !== '待月结',
     pending = (x) =>
@@ -707,10 +712,8 @@
       '筛选',
       `<form data-pr-search class="pa-filters">${fields.map(([k, title, get]) => field(title, `<select name="${k}"><option value="">全部</option>${[...new Set(input.map(get).filter(Boolean))].map((v) => `<option value="${e(v)}" ${current[k] === v ? 'selected' : ''}>${e(v)}</option>`).join('')}</select>`)).join('')}<div class="pa-actions"><button type="button" data-pr-reset>重置</button><button class="pa-primary">查询</button></div></form>`,
     );
-    return {
-      box,
-      data: input.filter((x) => fields.every(([k, , get]) => !current[k] || current[k] === get(x))),
-    };
+    const matches = x => fields.every(([k, , get]) => !current[k] || current[k] === get(x));
+    return {box, matches, data:input.filter(matches)};
   }
   const stages = {
     settlement: ['待月结', '已核对', '月结核对'],
@@ -718,16 +721,27 @@
     archive: ['已发布', '已归档', '归档结果'],
   };
   function archiveWait(c, x) {
-    if (c.hasEnded('appeal')) return '';
+    if (c.hasEnded('appeal', c.month)) return '';
     const end = c.db.periods?.[c.month]?.appeal?.end;
     return end
       ? '申诉期尚未结束，截止时间为 ' + end.replace('T', ' ') + '。'
       : '请先在考核时间配置中设置本月员工申诉的截止时间。';
   }
+  function autoArchiveRegional(c, x) {
+    if (x.p.scope !== '区域中台' || x.r.state !== '已发布' || !c.hasEnded('appeal', c.month) ||
+        pending(x) || calc(x).value == null) return false;
+    const start = c.db.periods?.[c.month]?.archive?.start;
+    if (start && Date.now() < new Date(start + '+08:00').getTime()) return false;
+    x.r.state = '已归档';
+    x.r.archivedAt = now();
+    x.r.log.unshift({at:x.r.archivedAt, role:'系统', text:'申诉期结束，所有事项已办结，自动归档。'});
+    return true;
+  }
   function stageAction(c, x, k) {
     const [from, to, label] = stages[k];
     const eligible = () =>
       c.role === '后台HRBP' &&
+      !(k === 'archive' && x.p.scope === '区域中台') &&
       active(c, k) &&
       x.r.state === from &&
       !pending(x) &&
@@ -1101,12 +1115,14 @@
               ? '尚有未结束的申诉或业务值更正。'
               : waiting || '办理时间：' + c.windowText(k),
           ) +
-          btn(
+          (k === 'archive' && x.p.scope === '区域中台'
+            ? note('本期由系统自动归档。')
+            : btn(
             'step',
             k,
             stages[k][2],
             !active(c, k) || a.value == null || pending(x) || Boolean(waiting),
-          );
+          ));
       }
     }
     c.modal('绩效明细 · ' + x.p.name, content, (d) => {
@@ -1133,30 +1149,62 @@
     return btn('export', '', '导出当前列表');
   }
   function tracking(c) {
-    const raw = records(c).map((x) => ({ ...x, status: x.pl ? calc(x).reason || '已取数' : '未下发方案' })),
-      f = filtered(c, 'tracking', raw, [['status', '办理状态', (x) => x.status]]);
+    const raw = records(c).map(x => {
+      const result = calc(x);
+      return {...x, result, status: x.pl ? result.reason || '已取数' : '未下发方案'};
+    }),
+      f = filtered(c, 'tracking', raw, [
+        ...(['后台HRBP','后台业务老师'].includes(c.role) ? [['store','门店',x=>x.p.store]] : []),
+        ['status', '办理状态', (x) => x.status],
+      ]);
+    const personal = ['小区','1线员工'].includes(c.role);
+    const groupTitle = c.role === '区域总' ? '所属小区' : '区域 / 门店';
+    const group = x => c.role === '区域总' ? x.p.district : x.p.store || x.p.org;
+    const complete = f.data.filter(x => finite(x.result.value));
+    const distribution = new Map();
+    for (const x of complete) {
+      const coefficient = fmt(x.result.value);
+      distribution.set(coefficient, (distribution.get(coefficient) || 0)+1);
+    }
+    const mean = complete.length ? complete.reduce((sum,x)=>sum + x.result.value,0)/complete.length : null;
+    const summary = personal ? '' : card('考核进度',
+      '<div class="pa-stats">' +
+        '<div class="pa-stat"><strong>' + f.data.length + '</strong><span>当前范围人数</span></div>' +
+        '<div class="pa-stat"><strong>' + complete.length + '</strong><span>已计算人数</span></div>' +
+        '<div class="pa-stat"><strong>' + fmt(mean) + '</strong><span>已计算人员平均绩效系数</span></div></div>' +
+      '<details><summary>查看系数分布</summary>' +
+        table(['已算出的绩效系数','人数','占已计算人数'],[...distribution].sort((a,b)=>+a[0]- +b[0])
+          .map(([value,count])=>[value,count,(100*count/complete.length).toFixed(1)+'%']),'当前筛选下尚无已算出的绩效系数') +
+      '</details>');
+    if (!personal) c.on('[data-pr-wide]', 'click', async (_,el) => {
+      if (el.disabled) return;
+      el.disabled=true;
+      try { await window.PerfMonthlyExports.processFile(c,f.data); }
+      catch { c.toast('宽表导出失败，请重试。'); }
+      finally { el.disabled=false; }
+    });
     bindDetails(c, 'tracking');
-    const hs = ['员工', '业务线', c.role === '区域总' ? '所属小区' : '区域 / 门店', '岗位', '已计分 / 基础项', '当前状态'],
+    const hs = ['员工', '业务线', groupTitle, '岗位', '已计分 / 基础项', ...(personal ? [] : ['当前绩效系数']), '当前状态'],
       rows = f.data.map((x) => {
-        const a = calc(x);
+        const a = x.result;
         return [
           x.p.name,
           x.p.biz,
-          c.role === '区域总' ? x.p.district : x.p.store || x.p.org,
+          group(x),
           x.p.job,
           x.pl
             ? a.ds.filter((d) => d.m.category === base && finite(d.score)).length +
               ' / ' +
               a.ds.filter((d) => d.m.category === base).length
             : '—',
-          x.status,
+          ...(personal ? [] : [fmt(a.value)]), x.status,
         ];
       });
     return (
-      f.box +
+      f.box + summary +
       card(
         '绩效过程跟踪',
-        note('业务值来自大数据。缺数保留为空，实绩为零时显示 0；更正通过 VHOME 流程办理。') +
+        note('业务值按每日 00:00 更新。当前展示演示数据，业务值更正通过 VHOME 办理。') +
           table(
             [...hs, '操作'],
             rows.map((row, i) => [
@@ -1164,7 +1212,7 @@
               f.data[i].pl ? btn('detail', f.data[i].p.id, '查看明细') : '—',
             ]),
           ),
-        exports(c, '绩效过程跟踪', hs, rows),
+        personal ? '' : btn('wide','','导出绩效过程宽表',!rows.length),
       ) +
       staffingPanel(
         c,
@@ -1266,9 +1314,10 @@
   function results(c) {
     const personal = c.role === '小区';
     const districtView = c.role === '区域总';
-    const raw = records(c)
+    const currentRows = context => records(context)
         .filter((x) => x.pl && (!personal || ['已发布', '已归档'].includes(x.r.state)))
-        .map((x) => ({ ...x, status: x.r.state })),
+        .map((x) => ({ ...x, status: x.r.state }));
+    const raw = currentRows(c),
       f = filtered(c, 'results', raw, [['state', '结果状态', (x) => x.status]]),
       groups = new Map();
     for (const x of f.data) {
@@ -1333,24 +1382,11 @@
           done.length ? fmt(done.reduce((v, d) => v + d.amount, 0)) : '—',
         ];
       });
-    const out = f.data.map((x) => {
-      const a = calc(x);
-      return [
-        c.month,
-        districtView ? '小区' : x.p.scope === '区域中台' ? '区域' : '门店',
-        districtView ? x.p.district : x.p.store || x.p.org,
-        x.p.id,
-        x.p.name,
-        x.p.job,
-        a.value == null ? '' : fmt(a.value),
-        fmt(a.amount),
-        x.r.state,
-      ];
-    });
-    const personColumns = [
-      '考核月份', '层级', districtView ? '所属小区' : '区域 / 门店', '工号', '姓名', '岗位', '最终绩效系数', '扣罚金额（元）', '办理状态',
-    ];
-    const exportButton = exports(c, '绩效结果', personColumns, out);
+    const download = window.PerfMonthlyExports;
+    const personColumns = download.resultHeaders(districtView);
+    const out = download.resultRows(c.month,districtView,f.data,calc);
+    c.on('[data-pr-months]','click',()=>download.openMonths(c,currentRows,f.matches,calc));
+    const exportButton = btn('months','','按月导出 Excel');
     if (personal) {
       bindDetails(c, 'results');
       return f.box + card(
