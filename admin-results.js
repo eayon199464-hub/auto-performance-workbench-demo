@@ -1092,15 +1092,15 @@
     const group = m.allocationGroup === 'flex' ? '弹性和综合评分' : '固定绩效';
     return effective + '<small class="pa-plan-category">' + group + ' · 组内 ' + fmt(m.groupWeight) + '%</small>';
   }
-  function metricTable(c, x, withFix = false) {
+  function metricTable(c, x, mode, withFix = false) {
+    const showValues = mode !== 'tracking';
     return table(
       [
         '考核项目',
         '分类',
         '占总绩效',
         '计分口径',
-        '实际值 / 确认',
-        '目标值',
+        ...(showValues ? ['实际值 / 确认', '目标值'] : []),
         '指标系数',
         '加权系数',
         '状态',
@@ -1126,14 +1126,16 @@
                 ? (m.protection.kind === 'store' ? '新店保护' : '新员工保护') + ' · ' + m.protection.months + ' 个自然月'
                 : m.condition,
         ),
-        e(
-          fixedReading ? fixedReading.actualText : m.category === base && usesRule(m) && !targetKind
-            ? m.ruleRecord?.rule.fields.length
-              ? '见取值明细'
-              : '—'
-            : (input ?? (m.category === base ? '待回传' : '—')),
-        ),
-        e(fixedReading ? fixedReading.targetText : targetKind ? (target ?? '待回传') : !usesRule(m) && m.algorithm === '达成率' ? fmt(m.target) : '—'),
+        ...(showValues ? [
+          e(
+            fixedReading ? fixedReading.actualText : m.category === base && usesRule(m) && !targetKind
+              ? m.ruleRecord?.rule.fields.length
+                ? '见取值明细'
+                : '—'
+              : (input ?? (m.category === base ? '待回传' : '—')),
+          ),
+          e(fixedReading ? fixedReading.targetText : targetKind ? (target ?? '待回传') : !usesRule(m) && m.algorithm === '达成率' ? fmt(m.target) : '—'),
+        ] : []),
         fmt(score),
         fmt(part),
         e(msg),
@@ -1226,11 +1228,11 @@
             `基础绩效与行为评价加权 ${fmt(a.total)}${a.fixedCoefficient != null ? '，保护固定系数 ' + fmt(a.fixedCoefficient) : ''}${a.minimum != null ? '，保护下限 ' + fmt(a.minimum) : ''}，扣减系数 ${fmt(a.debit)}。`,
         ) +
         (x.r.distribution && ['已发布','已归档','已核对'].includes(x.r.state) ? note('校准档位：'+x.r.distribution.label+' · '+x.r.distribution.at) : '') +
-        metricTable(c, x, mode === 'tracking') +
+        metricTable(c, x, mode, mode === 'tracking') +
         ruleDetail(c, x, a, mode);
     } else {
       content += note('本期结果尚未发布。');
-      if (c.role === '小区' && mode === 'tracking') content += metricTable(c, x);
+      if (c.role === '小区' && mode === 'tracking') content += metricTable(c, x, mode);
     }
     if (show && x.r.changes.length) {
       content +=
