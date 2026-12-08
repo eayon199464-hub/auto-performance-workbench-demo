@@ -1098,3 +1098,10 @@
 .pa-workbook [data-items] .pa-allocation-group th:nth-child(4) { width: 106px; }
 .pa-recipient-panel [data-recipient-results] { max-height: min(42vh, 340px); overflow: auto; }
 .pa-recipient-panel .pa-recipient-table th { position: sticky; top: 0; z-index: 1; }
+
+.pa-release-trial { border: 1px solid #d8e2ef; border-radius: 7px; background: #f7faff; padding: 12px 14px; margin-bottom: 16px; }
+.pa-release-trial h3 { margin: 0; }
+.pa-release-trial .pa-actions { justify-content: flex-start; flex-wrap: wrap; }
+.pa-release-trial .pa-actions label { min-width: 0; max-width: 100%; }
+.pa-release-trial select { max-width: 100%; }
+.pa-release-trial [data-preview-trial] { border-color: #809ed7; color: #174cb9; }

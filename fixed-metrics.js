@@ -142,6 +142,15 @@
     '2026-09': { E006: {sales_C01:1, sales_C02:2, sales_C03:1}, E101: {deliveryTimelyInvoices:12, deliveryMonthlyInvoices:18} },
     '2026-10': { E006: {sales_C01:0, sales_C02:0, sales_C03:0}, E101: {deliveryTimelyInvoices:14, deliveryMonthlyInvoices:20} },
   };
+  // Frozen demo results for the delivery example. The historical plan used a 70% standard.
+  // September: (12/18)/70%; October: (14/20)/70%. These are independent of the editable draft.
+  const archivedDeliveryExample = { '2026-09':0.9524, '2026-10':1 };
+  function archivedTrialExample(month, person) {
+    if (person.id !== 'E101' || person.name !== '示例交付专家' || person.job !== '交付服务专家' ||
+        person.biz !== '交付' || person.scope !== '一线（1+N）' || person.org !== '华东大区' ||
+        !['示范一店', '华东大区 · 示范一店'].includes(person.store) || !Object.hasOwn(archivedDeliveryExample,month)) return null;
+    return {previous:archivedDeliveryExample[month],source:'演示归档 · 5日交付达成率，历史标准 70%'};
+  }
   function monthEnd(month) {
     const [year, n] = month.split('-').map(Number);
     return new Date(Date.UTC(year, n, 0)).toISOString().slice(0, 10);
@@ -231,5 +240,5 @@
     const values = Object.fromEntries(m.inputs.map((f,i) => [f.key, sample[i]]));
     return { ...evaluate(m, values, { score: values.manualScore, apply: values.penaltyApplied }), exampleLabel: '匿名口径示例', period: exampleMonth };
   }
-  return { metrics, businessFields, list: () => metrics, get, snapshot, example, calculate };
+  return { metrics, businessFields, archivedTrialExample, list: () => metrics, get, snapshot, example, calculate };
 });

@@ -606,7 +606,13 @@
     if (firstVisit || seededWorkflow || reassignedDrafts) save();
     return {
       month, visiblePeople,
-      historyPeople: at => /^\d{4}-(0[1-9]|1[0-2])$/.test(at) ? monthPeople(at).filter(visible) : [],
+      historyPeople: (at, plan) => {
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(at)) return [];
+        const assignedLeads = session.role === '区域总' && plan && window.PerfPlans.isStoreLead(plan) &&
+          plan.handoffUnit === scopeNames['区域总'] && plan.workflowOwner === '区域总';
+        return monthPeople(at).filter(p => visible(p) || (assignedLeads && p.org === plan.handoffUnit &&
+          window.PerfPlans.isStoreLead(p) && p.store && plan.people?.some(recipient => recipient.id === p.id)));
+      },
       planStoreLeads: session.role === '区域总' ? people.filter(p => p.scope === '一线（1+N）' &&
         ['1+N店长','1+N总经理','全功能总经理'].includes(p.job) && p.store && p.org === scopeNames['区域总']) : [],
       people: ['后台HRBP', '后台业务老师'].includes(session.role) ? people : visiblePeople,

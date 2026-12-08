@@ -194,9 +194,10 @@
       rules = [];
     if (!historical && store && ((store.ready && !store.ready()) || store.error?.()))
       reason = '规则服务尚未就绪，本期结果待核对';
-    const values = historical
+    const values = x.replayInputs || (historical
       ? {}
-      : (window.PerfMetricBindings?.values(period, x.p) ?? store?.values(period, x.p) ?? {});
+      : (window.PerfMetricBindings?.values(period, x.p) ?? store?.values(period, x.p) ?? {}));
+    const ruleMonth = x.ruleMonth || period;
     const fields = store?.fields?.() || [];
     const evaluate = (rec, state, subject) => {
       const out = window.PerfRuleEngine?.evaluate(rec.rule, values, state) || {
@@ -251,7 +252,7 @@
             if (fixedReading.status !== '已计算') throw Error(fixedReading.reason || fixedReading.status);
             score = fixedReading.coefficient;
           } else if (usesRule(m)) {
-            const rec = m.ruleRecord || (!historical && store?.metricVersion(m.id, period, x.p));
+            const rec = m.ruleRecord || (!historical && store?.metricVersion(m.id, ruleMonth, x.p));
             if (!rec?.rule || historical)
               throw Error(historical ? '历史自定义结果缺少计算快照' : '无已发布的适用指标规则');
             const out = evaluate(rec, { coefficient: null, amount: 0 }, m.name);
@@ -375,7 +376,7 @@
     let coefficient = reason ? null : Math.max(fixedCoefficient ?? total, minimum ?? -Infinity) - debit;
     const globals = historical
       ? []
-      : (store?.globalVersions(period, x.p) || []).slice().sort((a, b) => a.rule.order - b.rule.order);
+      : (store?.globalVersions(ruleMonth, x.p) || []).slice().sort((a, b) => a.rule.order - b.rule.order);
     if (new Set(globals.map((rec) => rec.rule.order)).size !== globals.length)
       reason ||= '适用全局规则的执行顺序重复';
     for (const rec of globals) {
@@ -1661,56 +1662,166 @@
     const [year, month] = value.split('-').map(Number);
     return new Date(Date.UTC(year, month-1-offset, 1)).toISOString().slice(0,7);
   }
-  function trialRows(c, plan, months) {
-    const visibleIds=new Set(c.visiblePeople.map(p=>p.id));
-    const recipients = new Set((plan.people || []).map(p => p.id).filter(id => visibleIds.has(id)));
-    const matchesJob = p => (window.PerfNationalMetrics.canonicalJob(p.job) === window.PerfNationalMetrics.canonicalJob(plan.job)) &&
-      p.scope === plan.scope && window.PerfNationalMetrics.canonicalBiz(p.biz,p.scope,p.job) === plan.biz;
-    return months.flatMap(month => {
-      const people = c.historyPeople(month).filter(p => recipients.has(p.id) && matchesJob(p) &&
-        (plan.audience ? window.PerfPlans.matchesPlanAudience(plan, p) : !plan.areaOverride || p.org === plan.org) &&
-        (!plan.handoffUnit || [p.org,window.PerfAdmin.storeTitle(p)].includes(plan.handoffUnit) ||
-          plan.handoffUnit===p.store && plan.people?.some(r=>r.id===p.id && r.org===p.org)));
-      if (!people.length) return [{month, note:'当月无符合此方案的可见任职人员'}];
-      return people.map(p => {
-        const oldPlan = window.PerfPlans.forPerson(c.db,month,p.id);
-        const old = oldPlan && c.db.resultCases?.[JSON.stringify([month,oldPlan.id,oldPlan.version || 1,p.id])];
-        // Reuse a manual decision or simple metric reading only for an identical source metric and version.
-        const compatibleIds = new Set((oldPlan?.metrics || []).filter(prev => plan.metrics.some(current =>
-          current.id === prev.id && current.version === prev.version && current.formula === prev.formula)).map(m=>m.id));
-        const compatibleValues = obj => Object.fromEntries(Object.entries(obj || {}).filter(([key]) => compatibleIds.has(key)));
-        let fixedInputs;
-        if (old?.fixedInputs) {
-          // A prior plan may have saved only its own corrections. New metrics still get that month's source fields.
-          fixedInputs={};
-          const requested=plan.metrics.filter(m=>m.fixedMetric);
-          if (plan.metrics.some(m=>m.workbookMetric)) requested.push(window.PerfFixedPool.get('fixed-sales-training'));
-          for (const metric of requested) {
-            const reading=window.PerfFixedPool.calculate(metric,{month,person:p});
-            for (const field of reading.inputs) fixedInputs[field.key]=field.value;
-          }
-          Object.assign(fixedInputs,old.fixedInputs);
-        }
-        const r = {state:'待月结',manual:compatibleValues(old?.manual),values:compatibleValues(old?.values),
-          fixedInputs, penaltyTalks:old?.penaltyTalks, appeals:[],changes:[],log:[]};
-        const calculated = compute({p,pl:plan,r,period:month});
-        const previous = ['已发布','已归档'].includes(old?.state) ? old.calculationSnapshot?.value : null;
-        return {month,p,calculated,previous};
-      });
+  function samePosition(person, plan) {
+    const jobs = window.PerfNationalMetrics;
+    return person.scope === plan.scope &&
+      jobs.canonicalJob(person.job) === jobs.canonicalJob(plan.job) &&
+      jobs.canonicalBiz(person.biz,person.scope,person.job) === jobs.canonicalBiz(plan.biz,plan.scope,plan.job);
+  }
+  function historyForTrial(c, month, person, draft) {
+    const versions = window.PerfPlans.versionsForPerson(c.db, month, person.id);
+    let latest;
+    for (const plan of versions) {
+      if (!samePosition(person, plan)) continue;
+      const owner = plan.people.find(p => p.id === person.id);
+      const assignment = {...person,...owner};
+      if (!window.PerfPlans.matchesPlanAudience(draft, assignment)) continue;
+      if (c.role === '区域总' && (assignment.org !== person.org || assignment.district !== person.district) ||
+          c.role === '1+N店长' && window.PerfAdmin.storeTitle(assignment) !== window.PerfAdmin.storeTitle(person)) continue;
+      const key = JSON.stringify([month,plan.id,plan.version || 1,person.id]);
+      const record = c.db.resultCases?.[key];
+      if (!record) continue;
+      latest ||= {plan,record};
+      if (['已发布','已归档'].includes(record.state) && finite(record.calculationSnapshot?.value)) {
+        return {plan,record,previous:Number(record.calculationSnapshot.value),source:plan.title+' · V'+(plan.version || 1)};
+      }
+    }
+    if (!versions.length) return window.PerfFixedPool?.archivedTrialExample?.(month,person) || {};
+    return latest || {};
+  }
+  function replayForPerson(c, draft, month, person) {
+    const {plan:oldPlan,record,previous,source} = historyForTrial(c,month,person,draft);
+    const frozen = record?.calculationSnapshot;
+    const recorded = {...record?.fixedInputs};
+    for (const rule of frozen?.rules || []) for (const item of rule.fields || []) {
+      if (item.field?.key) recorded[item.field.key] = item.value;
+    }
+    for (const entry of frozen?.ds || []) for (const field of entry.fixedReading?.inputs || []) {
+      recorded[field.key] = field.value;
+    }
+    const replayInputs = {...(window.PerfMetricBindings?.values(month,person) ?? window.PerfRuleStore?.values(month,person)), ...recorded};
+    const compatible = new Set((oldPlan?.metrics || []).filter(old => draft.metrics.some(m =>
+      m.id === old.id && m.version === old.version && m.category === old.category && m.formula === old.formula &&
+      m.actualKey === old.actualKey && m.ruleRecord?.version === old.ruleRecord?.version)).map(m=>m.id));
+    const compatibleValues = obj => Object.fromEntries(Object.entries(obj || {}).filter(([key])=>compatible.has(key)));
+    const values = compatibleValues(record?.values);
+    for (const d of frozen?.ds || []) if (d.m && compatible.has(d.m.id) && d.m.category === base && finite(d.input)) values[d.m.id] = d.input;
+    let fixedInputs;
+    if (Object.keys(recorded).length) {
+      fixedInputs = {};
+      const requested = draft.metrics.filter(m=>m.fixedMetric);
+      if (draft.metrics.some(m=>m.workbookMetric)) requested.push(window.PerfFixedPool.get('fixed-sales-training'));
+      for (const m of requested) {
+        const reading=window.PerfFixedPool.calculate(m,{month,person});
+        for (const field of reading.inputs) fixedInputs[field.key]=field.value;
+      }
+      Object.assign(fixedInputs,recorded);
+    }
+    const manual=compatibleValues(record?.manual);
+    for (const audit of frozen?.rules || []) {
+      const task=audit.task?.id;
+      if (task?.startsWith('rule-confirm:') && record?.manual?.[task]) manual[task]=record.manual[task];
+    }
+    const r = {state:'待月结',manual,values,fixedInputs,penaltyTalks:record?.penaltyTalks,appeals:[],changes:[],log:[]};
+    const calculated=compute({p:person,pl:draft,r,period:month,ruleMonth:draft.month,replayInputs});
+    return {month,p:person,calculated,previous:previous ?? null,source};
+  }
+  function trialRows(c,plan,months) {
+    const recipients=new Set(window.PerfPlans.visibleRecipients(c,plan).map(p=>p.id));
+    return months.flatMap(month=>{
+      const matched=new Set(), rows=[];
+      for (const person of c.historyPeople(month,plan)) {
+        if (matched.has(person.id) || !recipients.has(person.id) || !samePosition(person,plan) ||
+            !window.PerfPlans.matchesPlanAudience(plan,person)) continue;
+        matched.add(person.id);
+        rows.push(replayForPerson(c,plan,month,person));
+      }
+      if (matched.size < recipients.size) rows.push({month,note:(recipients.size-matched.size)+' 位接收人员在该月没有匹配的任职记录'});
+      return rows;
     });
   }
-  function openTrial(c,plan) {
+  const trialDelta = row => finite(row?.calculated?.value) && finite(row.previous)
+    ? Number((Number(fmt(row.calculated.value))-Number(fmt(row.previous))).toFixed(4)) : null;
+  function trialSummary(rows) {
+    let pairs=0, higher=0, lower=0, same=0, missing=0, noBaseline=0, before=0, after=0;
+    for (const row of rows) {
+      if (!row.p) continue;
+      if (!finite(row.calculated?.value)) {missing++;continue;}
+      const delta=trialDelta(row);
+      if (delta === null) {noBaseline++;continue;}
+      pairs++;before+=Number(row.previous);after+=Number(row.calculated.value);
+      if (delta > 0) higher++;
+      else if (delta < 0) lower++;
+      else same++;
+    }
+    return {pairs,higher,lower,same,missing,noBaseline,total:pairs+missing+noBaseline,
+      meanBefore:pairs ? before/pairs : null,meanAfter:pairs ? after/pairs : null,meanChange:pairs ? (after-before)/pairs : null};
+  }
+  const signedTrial = n => !finite(n) ? '—' : (Number(fmt(n))>0 ? '+' : '')+fmt(n);
+  function trialReport(rows,months) {
+    const summary=trialSummary(rows);
+    const perMonth=months.map(month=>{
+      const r=trialSummary(rows.filter(row=>row.month===month));
+      return [e(month),r.pairs,fmt(r.meanBefore),fmt(r.meanAfter),signedTrial(r.meanChange),r.higher+' / '+r.same+' / '+r.lower];
+    });
+    const distribution=months.flatMap(month=>{
+      const counts=new Map();
+      for (const row of rows) if (row.month===month && trialDelta(row)!==null) {
+        const add=(value,i)=>{const key=fmt(value), entry=counts.get(key)||[0,0];entry[i]++;counts.set(key,entry);};
+        add(row.previous,0);add(row.calculated.value,1);
+      }
+      return [...counts].sort((a,b)=>+a[0]- +b[0]).map(([value,[old,current]])=>[e(month),value,old,current]);
+    });
+    const stats = (value, label) => '<div class="pa-stat"><strong>'+e(value)+'</strong><span>'+e(label)+'</span></div>';
+    return '<h3>试算结果对比</h3><div class="pa-stats">'+stats(summary.pairs,'可比人次')+
+      stats(summary.missing,'缺少数据，未算出')+stats(summary.noBaseline,'已算出，无历史正式结果')+'</div>'+
+      note(summary.pairs ? '在可比人员中，上升 '+summary.higher+' 人次，持平 '+summary.same+' 人次，下降 '+summary.lower+' 人次。同一员工每月计一次。' :
+        '所选月份暂无可比结果。请查看人员明细中的原因，或更换历史月份。')+
+      table(['月份','可比人次','原平均系数','试算平均系数','平均变化','上升 / 持平 / 下降'],perMonth)+
+      (distribution.length ? '<details><summary>查看新旧系数分布</summary>'+table(['历史月份','绩效系数','原方案人数','新方案人数'],distribution)+'</details>' : '')+
+      '<h3>人员明细</h3><div data-trial-rows></div>';
+  }
+  function trialDetails(root,rows,plan) {
+    const size=20, last=Math.max(1,Math.ceil(rows.length/size));
+    const render=page=>{
+      const cells=rows.slice((page-1)*size,page*size).map(row=>{
+        if (!row.p) return [e(row.month),'—','—','—','—',e(row.note)];
+        const a=row.calculated, delta=trialDelta(row);
+        const reason=!finite(a.value) ? a.reason || '未算出' : !finite(row.previous) ? '无历史正式结果' : '查看指标';
+        const detail='<details><summary>'+e(reason)+'</summary>'+table(['指标','占总绩效','试算系数','计分依据'],
+          a.ds.map(d=>{
+            const basis=d.fixedReading?.substitution || d.m.formula;
+            return [e(d.m.name),metricWeight(plan,d.m),fmt(d.score),e(d.msg)+(basis ? '<small class="pa-plan-category">'+e(basis)+'</small>' : '')];
+          }))+'</details>';
+        return [e(row.month),e(row.p.name),fmt(row.previous)+(row.source ? '<small class="pa-plan-category">'+e(row.source)+'</small>' : ''),
+          fmt(a.value),signedTrial(delta),detail];
+      });
+      root.innerHTML=table(['历史月份','员工','原正式系数','新方案系数','变化','依据'],cells)+
+        (last>1?'<div class="pa-actions"><button type="button" data-prev '+(page===1?'disabled':'')+'>上一页</button><span>'+page+' / '+last+'</span><button type="button" data-next '+(page===last?'disabled':'')+'>下一页</button></div>':'');
+      if (last>1) {root.querySelector('[data-prev]').onclick=()=>render(page-1);root.querySelector('[data-next]').onclick=()=>render(page+1);}
+    };
+    render(1);
+  }
+  function openTrial(c,plan,{onBack,backLabel = '返回下发预览'} = {}) {
     if (!plan || !['后台HRBP','后台业务老师','区域总','1+N店长'].includes(c.role)) return;
-    const people = (plan.people || []).filter(p => c.visiblePeople.some(current => current.id === p.id));
+    const people = window.PerfPlans.visibleRecipients(c,plan);
     if (!people.length) { c.toast('当前权限范围内没有可试算的方案人员。'); return; }
     const example = [1,2,3].map(n => priorMonth(plan.month,n));
     c.modal('历史试算 · '+plan.title,
-      note('用当前方案的指标和权重重算所选历史月。已有正式结果可逐月对照；缺少业务底数或评价记录时显示缺项。') +
+      note('用本次方案的指标和权重重算历史月份，与同一员工、同一月份已发布或归档的绩效系数对比。') +
       '<form data-trial-form><fieldset><legend>历史月份</legend><div class="pa-actions" data-trial-months></div></fieldset>'+
       '<div class="pa-actions"><input type="month" aria-label="其他历史月份" data-trial-other max="'+e(example[0])+'">'+
       '<button type="button" data-trial-add>添加月份</button><button class="pa-primary" type="submit">开始试算</button></div>'+
-      '<p class="pa-note" role="status"></p></form><div data-trial-report></div>',
+      '<p class="pa-note" role="status"></p></form><div data-trial-report></div>'+
+      (onBack ? '<footer class="pa-actions"><button type="button" data-trial-back>'+e(backLabel)+'</button></footer>' : ''),
       dialog => {
+        if (onBack) {
+          dialog.querySelector('[data-trial-back]').onclick=onBack;
+          dialog.querySelector('.pa-close').addEventListener('click',onBack);
+          dialog.addEventListener('keydown',event=>{
+            if (event.key === 'Escape') {event.preventDefault();event.stopPropagation();onBack();}
+          });
+        }
         const container = dialog.querySelector('[data-trial-months]'), picker = dialog.querySelector('[data-trial-other]'),
           status = dialog.querySelector('[role=status]'), report = dialog.querySelector('[data-trial-report]');
         const valid = month => /^\d{4}-(0[1-9]|1[0-2])$/.test(month) && month < plan.month;
@@ -1732,32 +1843,13 @@
           const months=[...container.querySelectorAll(':checked')].map(el=>el.value).filter(valid).sort();
           if (!months.length) {reset();status.textContent='请至少选择一个历史月。';return;}
           const rows = trialRows(c,plan,months);
-          const done = rows.filter(row=>finite(row.calculated?.value));
-          status.textContent='已按月试算 '+months.length+' 个月，得到 '+done.length+' 条完整结果。';
-          const distribution = months.flatMap(month=>{
-            const complete=done.filter(row=>row.month===month);
-            const counts=new Map();
-            for (const row of complete) {
-              const value=fmt(row.calculated.value);
-              counts.set(value, (counts.get(value)||0)+1);
-            }
-            if (!counts.size) return [[e(month),'—','0','—']];
-            return [...counts].sort((a,b)=>Number(a[0])-Number(b[0])).map(([value,count])=>
-              [e(month),e(value),count,(100*count/complete.length).toFixed(1)+'%']);
-          });
-          report.innerHTML='<details><summary>逐月查看试算系数分布</summary>'+
-            table(['历史月份','试算系数','人数','占本月完整结果'],distribution)+'</details>'+
-            table(['历史月份','员工','原正式系数','新方案试算系数','指标计算明细'],rows.map(row=>{
-            if (!row.p) return [e(row.month),'—','—','—',e(row.note)];
-            const a=row.calculated;
-            const details='<details><summary>'+e(a.reason || '查看指标')+'</summary>'+
-              table(['指标','占总绩效','试算系数','取数 / 计分情况'], a.ds.map(d=>[e(d.m.name),metricWeight(plan,d.m),fmt(d.score),e(d.msg)]))+'</details>';
-            return [e(row.month),e(row.p.name),fmt(row.previous),fmt(a.value),details];
-          }));
+          status.textContent='已完成 '+months.length+' 个月的试算，结果仅供下发前核对。';
+          report.innerHTML=trialReport(rows,months);
+          trialDetails(report.querySelector('[data-trial-rows]'),rows,plan);
         };
       });
   }
-  window.PerfPlanTrial = {open:openTrial};
+  window.PerfPlanTrial = {open:openTrial,rows:trialRows,summary:trialSummary};
   Object.assign(pages, { tracking, tasks, results, mine });
   window.PerfResultsAdmin = {
     calculate: calc,

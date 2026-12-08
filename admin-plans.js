@@ -1466,7 +1466,7 @@
     const plan = api.versionsForPerson(c.db, c.month, personId).find(p => p.id === planId);
     return plan ? planBody(c, plan) : '';
   };
-  function editPlan(c, orig) {
+  function editPlan(c, orig, returnToPreview) {
     if (!canEditPlan(c, orig)) return;
     const eligible = c.role === regionManager && orig && isStoreLead(orig)
       ? c.planStoreLeads || [] : c.visiblePeople,
@@ -1535,9 +1535,12 @@
     const audienceFields = '<div class="pa-form-grid pa-plan-audience" data-plan-audience><div data-plan-regions></div>' +
       field('组织','<select name="planOrganization" required></select>') + '<div data-plan-jobs></div></div>' +
       '<div data-legacy-audience></div><div data-plan-job-tabs></div>';
+    const formActions = footer(returnToPreview ? '保存并返回预览' : '保存草稿');
+    const saveButtons = !returnToPreview && c.role === headquarters ? formActions.replace('</footer>',
+      '<button type="submit" data-preview-draft>保存并预览</button></footer>') : formActions;
     c.modal(
       (localOwner ? (c.role === regionManager ? '大区补充' : '店长选配') : rev ? '修订' : editing ? '编辑' : '新建') + '岗位方案',
-      `<form>${audienceFields}<div data-plan-content hidden><div data-plan-routing></div>${field('方案名称', input('title', '', 'required maxlength="100"' + (localOwner ? ' readonly' : '')))}<fieldset class="pa-plan-metrics pa-workbook"><legend>方案指标</legend><div class="pa-evaluation-option" data-evaluation></div><div data-items></div><div data-legacy></div><div class="pa-weight-total" data-total></div><div data-references></div><div data-policies></div></fieldset><div data-commission-picker></div><fieldset><legend>本月下发名单</legend><div data-people></div></fieldset></div>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${footer('保存草稿')}</form>`,
+      `<form>${audienceFields}<div data-plan-content hidden><div data-plan-routing></div>${field('方案名称', input('title', '', 'required maxlength="100"' + (localOwner ? ' readonly' : '')))}<fieldset class="pa-plan-metrics pa-workbook"><legend>方案指标</legend><div class="pa-evaluation-option" data-evaluation></div><div data-items></div><div data-legacy></div><div class="pa-weight-total" data-total></div><div data-references></div><div data-policies></div></fieldset><div data-commission-picker></div><fieldset><legend>本月下发名单</legend><div data-people></div></fieldset></div>${rev ? '<p class="pa-note">修订将生成新草稿。再次下发前，员工继续使用当前版本。</p>' : ''}${saveButtons}</form>`,
       (d) => {
         const f = d.querySelector('form'),
           q = (k) => f.querySelector(k),
@@ -1722,7 +1725,7 @@
           const content = q('[data-plan-content]');
           content.hidden = !chosen;
           f.elements.title.disabled = !chosen;
-          q('[type=submit]').disabled = !chosen;
+          f.querySelectorAll('button[type=submit]').forEach(button=>{button.disabled=!chosen;});
           const tabs = q('[data-plan-job-tabs]');
           tabs.innerHTML = selectedJobs.length > 1 ? '<p class="pa-note">分别配置各岗位的指标和接收人，完成后统一保存。</p>' +
             selectedJobs.map(key => '<button type="button" data-plan-job-tab="' + e(key) + '" value="' + e(key) +
@@ -1844,7 +1847,7 @@
         }
         drawAudience();
         showJob(chosen);
-        q('[data-cancel]').onclick = () => c.close();
+        q('[data-cancel]').onclick = returnToPreview ? () => returnToPreview() : () => c.close();
         function buildJobDraft(useOriginalId) {
           const savedRegions = !regionChanged && source.job && originalAudience.regions.includes(national) ? [national] : regions;
           const audience = {regions:assignedRegion ? [assignedRegion] : [...savedRegions],unit};
@@ -1937,8 +1940,12 @@
           }
           if (editing) c.db.plans.splice(c.db.plans.indexOf(orig),1,...records);
           else c.db.plans.unshift(...records);
+          const checked = new Set(Array.from(c.root.querySelectorAll('[data-p-check]:checked'),el=>el.value));
           c.save(); c.close(); c.refresh();
+          for (const checkbox of c.root.querySelectorAll('[data-p-check]')) checkbox.checked = checked.has(checkbox.value);
           c.toast?.(records.length > 1 ? '已保存 ' + records.length + ' 个岗位方案草稿' : '草稿已保存');
+          if (returnToPreview) returnToPreview(records);
+          else if (ev.submitter?.hasAttribute('data-preview-draft')) issue(c,records,{configuration:true});
         };
       },
     );
@@ -1997,11 +2004,19 @@
       };
     });
   }
-  function issue(c, plans) {
-    if (!plans.length || plans.some(p => !canReleasePlan(c,p))) return;
+  function issue(c, plans, {configuration=false, selectedId} = {}) {
+    const permitted = p => configuration ? p?.status === '草稿' && canEditPlan(c,p) : canReleasePlan(c,p);
+    if (!plans.length || plans.some(p=>!permitted(p) || !c.db.plans.includes(p))) return;
     const errors = () =>
       plans.map((p) => {
-        if (!canReleasePlan(c,p)) return '当前角色无权下发此方案';
+        if (configuration) {
+          const issue = checkPlan(p);
+          if (issue && p.allocation?.version === 2 && localShare(p) && ownerOf(p) === headquarters &&
+              window.PerfPlanAllocation.validate(p) && !window.PerfPlanAllocation.validate(p,'handoff'))
+            return '待下级完成弹性和综合评分配置';
+          return issue;
+        }
+        if (!permitted(p) || !c.db.plans.includes(p)) return '当前角色无权下发此方案';
         if (c.role === business && c.db.plans.some(v => v.month === p.month && v.status === '草稿' &&
           ownerOf(v) !== headquarters && v.people?.some(one => p.people.some(other => other.id === one.id)))) {
           return '该岗位的接收人员已有方案正在办理，请先处理已有任务。';
@@ -2046,17 +2061,61 @@
     const preview = table(
       ['方案', '适用组织 / 岗位', '本次接收人员', ...(hasCommissions ? ['提成'] : []), '校验'],
       plans.map((p, i) => row([
-        e(p.title) + ' · V' + e(p.version) + (predecessors(p).length > 1 ? '<small>下发后替代 ' + predecessors(p).length + ' 个原版本</small>' : ''), e(p.scope) + ' / ' + e(p.job), '<div data-preview-roster="' + i + '"></div>',
+        e(p.title) + ' · V' + e(p.version) + (predecessors(p).length > 1 ? '<small>下发后替代 ' + predecessors(p).length + ' 个原版本</small>' : ''),
+        e(p.scope) + ' / ' + e(p.job) + '<small class="pa-plan-category">' + e(scopeLabel(p)) + '</small>', '<div data-preview-roster="' + i + '"></div>',
         ...(hasCommissions ? [(p.commissions || []).map(m => e(m.name) + ' · ' + e(m.formula)).join('<br>') || '—'] : []),
         e(errs[i] || '可下发'),
       ])).join(''),
     );
+    const initial = Math.max(0,plans.findIndex(p=>p.id === selectedId));
+    const which = plans.length === 1 ? '' : '<label>试算岗位方案<select data-trial-plan aria-label="试算岗位方案">' +
+      plans.map((p,index)=>'<option value="'+index+'"'+(index===initial?' selected':'')+'>'+
+        e(p.title+' · '+scopeLabel(p)+' · V'+p.version)+'</option>').join('')+'</select></label>';
+    const actions = '<section class="pa-release-trial"><div><h3>下发前试算</h3>' +
+      '<p class="pa-note">可选用历史月份的数据检验本次方案的指标和权重。</p></div>' +
+      '<div class="pa-actions">'+which+button('preview-trial','历史试算','')+button('adjust-draft','调整草稿','')+'</div>' +
+      '<p class="pa-note" data-trial-hint hidden></p></section>';
+    const confirm = configuration ? '' : '<button data-confirm-release class="pa-primary"'+
+      (errs.some(Boolean)?' disabled':'')+'>确认下发（'+plans.length+' 个方案）</button>';
     c.modal(
-      '方案下发预览',
-      `${preview}<p class="pa-note">确认下发后，所选人员可在「我的绩效」查看本版本的指标和口径。修订版下发后生效，原版本可在「岗位方案通知」中查看。</p><p role="alert" class="pa-error"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button data-confirm-release class="pa-primary" ${errs.some(Boolean) ? 'disabled' : ''}>确认下发（${plans.length} 个方案）</button></footer>`,
+      configuration ? '岗位方案预览' : '方案下发预览',
+      actions+preview+(configuration ? '' : '<p class="pa-note">确认下发后，所选人员可在「我的绩效」查看本版本的指标和口径。修订版下发后生效，原版本可在「岗位方案通知」中查看。</p>')+
+      '<p role="alert" class="pa-error"></p><footer class="pa-actions">'+button('cancel',configuration?'完成':'取消','')+confirm+'</footer>',
       (d) => {
         d.querySelector('[data-cancel]').onclick = () => c.close();
         plans.forEach((p,index) => viewRecipients(d.querySelector('[data-preview-roster="' + index + '"]'), scoped(c,p), c));
+        const whichPlan = d.querySelector('[data-trial-plan]');
+        const current = () => plans[whichPlan ? Number(whichPlan.value) : 0];
+        const tryButton = d.querySelector('[data-preview-trial]'), edit = d.querySelector('[data-adjust-draft]');
+        function showActions() {
+          const p=current(), reason = checkPlan(p);
+          tryButton.disabled = !window.PerfPlanTrial || !permitted(p) || !!reason || !scoped(c,p).length;
+          edit.hidden = !canEditPlan(c,p);
+          const hint = d.querySelector('[data-trial-hint]');
+          const index=plans.indexOf(p);
+          hint.hidden = !tryButton.disabled;
+          hint.textContent = tryButton.disabled ? (errs[index] || reason || '当前范围没有可试算的接收人员。') : '';
+        }
+        if (whichPlan) whichPlan.onchange = showActions;
+        showActions();
+        function resume(previous, replacements) {
+          const next = plans.flatMap(p => p.id === previous.id && replacements ? replacements : [p]);
+          const saved = next.map(p=>c.db.plans.find(item=>item.id === p.id));
+          if (saved.some(p=>!permitted(p))) {
+            c.close(); c.refresh(); c.toast?.('方案的办理状态已变化，请重新选择。'); return;
+          }
+          issue(c,saved,{configuration,selectedId:replacements?.[0]?.id || previous.id});
+        }
+        tryButton.onclick = () => {
+          const p=current();
+          if (!permitted(p) || tryButton.disabled) return;
+          window.PerfPlanTrial.open(c,p,{onBack:()=>resume(p),backLabel:configuration?'返回方案预览':'返回下发预览'});
+        };
+        edit.onclick = () => {
+          const p=current();
+          if (canEditPlan(c,p)) editPlan(c,p,records=>resume(p,records));
+        };
+        if (configuration) return;
         d.querySelector('[data-confirm-release]').onclick = () => {
           const msgs = errors().filter(Boolean);
           if (!c.isOpen('release') || msgs.length) {
@@ -2110,10 +2169,6 @@
       canRelease = all.some(p => canReleasePlan(c,p)),
       canEdit = canEditPlan(c);
     c.on('[data-p-new]', 'click', () => editPlan(c));
-    c.on('[data-p-trial]', 'click', (_, el) => {
-      const plan = find(el);
-      if (plan && [headquarters,business,regionManager,storeManager].includes(c.role)) window.PerfPlanTrial?.open(c,plan);
-    });
     c.on('[data-p-info]', 'click', (_, el) => planDetail(c, find(el)));
     c.on('[data-p-edit]', 'click', (_, el) => editPlan(c, find(el)));
     c.on('[data-p-issue]', 'click', (_, el) => issue(c, [find(el)]));
@@ -2183,9 +2238,6 @@
             `<span class="pa-badge ${p.status === '已下发' ? 'ok' : p.status === '草稿' ? 'warn' : ''}">${e(statusLabel(p))}</span>`,
             'V' + e(p.version),
             button('p-info', '查看', 'pa-link', p.id) +
-              (window.PerfPlanTrial && [headquarters,business,regionManager,storeManager].includes(c.role) && p.status !== '历史版本' &&
-                scoped(c,p).some(person => c.visiblePeople.some(visible => visible.id === person.id))
-                ? button('p-trial','历史试算','pa-link',p.id) : '') +
               (canEditPlan(c,p)
                 ? button('p-edit', p.status === '已下发' ? '修订' : c.role === regionManager ? '补充指标' : c.role === storeManager ? '选配指标' : '编辑', 'pa-link', p.id)
                 : '') +
