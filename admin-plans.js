@@ -1991,7 +1991,7 @@
     const preview = table(
       ['方案', '适用组织 / 岗位', '本次接收人员', ...(hasCommissions ? ['随方案下发的提成指标及公式'] : []), '校验'],
       plans.map((p, i) => row([
-        e(p.title) + ' · V' + e(p.version) + (predecessors(p).length > 1 ? '<small>下发后替代 ' + predecessors(p).length + ' 个原版本</small>' : ''), e(p.scope) + ' / ' + e(p.job), e(p.people.map(x => [x.name, x.store || x.district || x.org].filter(Boolean).join(' · ')).join('、') || '暂无接收人员'),
+        e(p.title) + ' · V' + e(p.version) + (predecessors(p).length > 1 ? '<small>下发后替代 ' + predecessors(p).length + ' 个原版本</small>' : ''), e(p.scope) + ' / ' + e(p.job), e(p.people.map(x => [x.name, personOrganization(x)].filter(Boolean).join(' · ')).join('、') || '暂无接收人员'),
         ...(hasCommissions ? [(p.commissions || []).map(m => e(m.name) + ' · ' + e(m.formula)).join('<br>') || '—'] : []),
         e(errs[i] || '可下发'),
       ])).join(''),
