@@ -839,6 +839,16 @@
 .pa-overlay .pa-form-grid > label {
   display: block;
 }
+.pa-overlay .pa-plan-audience {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.pa-plan-audience select {
+  width: 100%;
+  min-width: 0;
+}
+@media (max-width: 760px) {
+  .pa-overlay .pa-plan-audience { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .pa-card > .pa-note,
 .pa-modal-body > .pa-note {
   margin-bottom: 12px;

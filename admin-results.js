@@ -1655,6 +1655,7 @@
       p.scope === plan.scope && window.PerfNationalMetrics.canonicalBiz(p.biz,p.scope,p.job) === plan.biz;
     return months.flatMap(month => {
       const people = c.historyPeople(month).filter(p => recipients.has(p.id) && matchesJob(p) &&
+        (!plan.audience || window.PerfPlans.matchesPlanAudience(plan, p)) &&
         (!plan.areaOverride || p.org === plan.org) && (!plan.handoffUnit || [p.org,window.PerfAdmin.storeTitle(p)].includes(plan.handoffUnit) ||
           plan.handoffUnit===p.store && plan.people?.some(r=>r.id===p.id && r.org===p.org)));
       if (!people.length) return [{month, note:'当月无符合此方案的可见任职人员'}];
