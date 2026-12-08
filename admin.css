@@ -1051,3 +1051,50 @@
 .pa-overlay [data-plan-job-tab][aria-pressed=true] {
   border-color: #a9c4fb; background: #edf3ff; color: #174ebd; font-weight: 600;
 }
+
+.pa-recipient-list { margin: 2px 0; min-width: 0; }
+.pa-recipient-list > summary {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  padding: 8px 0; cursor: pointer; list-style: none;
+}
+.pa-recipient-list > summary::-webkit-details-marker { display: none; }
+.pa-recipient-list > summary strong { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.pa-recipient-disclose { color: var(--pa-blue); white-space: nowrap; font-size: 13px; }
+.pa-recipient-disclose::after {
+  content: ''; display: inline-block; width: 6px; height: 6px; margin: 0 3px 3px 7px;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
+.pa-recipient-list[open] .pa-recipient-disclose::after { transform: translateY(2px) rotate(225deg); }
+.pa-recipient-panel { min-width: 0; }
+.pa-recipient-filters, .pa-recipient-bulk, .pa-recipient-pager {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+}
+.pa-recipient-filters { margin: 4px 0; }
+.pa-recipient-filters input[type=search] { flex: 1 1 160px; min-width: 0; max-width: 340px; }
+.pa-recipient-filters label { display: flex; align-items: center; gap: 4px; }
+.pa-recipient-bulk { margin-bottom: 6px; }
+.pa-modal .pa-recipient-table { width: 100%; min-width: 0; border-collapse: collapse; table-layout: fixed; }
+.pa-modal .pa-recipient-table :is(th,td) { padding: 5px 7px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.pa-modal .pa-recipient-table th { color: #485971; background: #f0f4f8; }
+.pa-modal .pa-recipient-table:has(input[type=checkbox]) th:first-child { width: 48px; }
+.pa-recipient-table small { display: block; color: #58697c; font-size: 12px; }
+.pa-recipient-pager { justify-content: flex-end; margin-top: 8px; }
+.pa-recipient-pager span, .pa-recipient-empty { color: #526278; font-size: 13px; }
+.pa-recipient-pager span { margin-right: auto; }
+.pa-modal .pa-recipient-pager button { padding: 2px 8px; min-height: 28px; }
+
+.pa-allocation legend { font-weight: 650; }
+.pa-allocation-groups { display: flex; align-items: end; flex-wrap: wrap; gap: 12px 24px; margin: 12px 0; }
+.pa-allocation-groups > label { display: grid; gap: 5px; }
+.pa-allocation-groups .pa-weight-input input { width: 85px; }
+.pa-allocation-group + .pa-allocation-group { margin-top: 16px; }
+.pa-allocation-group > header { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 8px 2px; }
+.pa-allocation-group h3 { margin: 0; }
+.pa-allocation-group h3 small, .pa-allocation-group > header > span { font-size: 13px; color: #51647b; font-weight: 500; }
+
+.pa-recipient-source { margin: 0 0 6px; color: #58697c; font-size: 12px; }
+
+.pa-workbook [data-items] .pa-allocation-group :is(th,td):first-child { width: 66px; white-space: nowrap; }
+.pa-workbook [data-items] .pa-allocation-group th:nth-child(4) { width: 106px; }
+.pa-recipient-panel [data-recipient-results] { max-height: min(42vh, 340px); overflow: auto; }
+.pa-recipient-panel .pa-recipient-table th { position: sticky; top: 0; z-index: 1; }

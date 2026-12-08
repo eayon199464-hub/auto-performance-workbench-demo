@@ -69,6 +69,7 @@
     return [regionManager, storeManager].includes(p.workflowOwner) ? p.workflowOwner : headquarters;
   }
   function localShare(p) {
+    if (p.allocation?.version === 2) return Number(p.allocation.flexShare) || 0;
     if (p.scope === regional) return (p.regionElectives ?? (ownerOf(p) === regionManager)) ? 50 : 0;
     return p.storeElectives ? 20 : 0;
   }
@@ -81,7 +82,9 @@
     if (p.status !== '草稿') return p.status;
     if (ownerOf(p) === regionManager) return '待大区办理';
     if (ownerOf(p) === storeManager) return '待店长办理';
-    return routeOwner(p) === business && p.people?.length && Math.abs(sum((p.metrics || []).filter(weighted))-100) < 1e-7 ? '待业务下发' : '总部配置中';
+    const complete = p.allocation?.version === 2 ? !window.PerfPlanAllocation.validate(p) :
+      Math.abs(sum((p.metrics || []).filter(weighted))-100) < 1e-7;
+    return routeOwner(p) === business && p.people?.length && complete ? '待业务下发' : '总部配置中';
   }
   const national = '全国';
   const allUnits = '全部组织';
@@ -504,13 +507,18 @@
     return '';
   }
   function checkPlan(p) {
-    if (!p.metrics.some((m) => m.category === C[0])) return '请至少选择一项基础绩效。';
-    const ws = p.metrics.filter(weighted);
-    if (ws.some((m) => !num(m.weight) || +m.weight <= 0 || +m.weight > 100) || Math.abs(sum(ws) - 100) > 1e-7)
-      return '基础绩效与行为评价的权重合计须为 100%，选用项权重须大于 0。';
-    const comprehensive = p.metrics.filter(isComprehensive);
-    if (comprehensive.length > 1 || (comprehensive.length && Math.abs(sum(comprehensive) - 20) > 1e-7))
-      return '综合评价占本期绩效的 20%，请核对综合评价的权重。';
+    if (p.allocation?.version === 2) {
+      const issue = window.PerfPlanAllocation.validate(p);
+      if (issue) return issue;
+    } else {
+      if (!p.metrics.some((m) => m.category === C[0])) return '请至少选择一项基础绩效。';
+      const ws = p.metrics.filter(weighted);
+      if (ws.some((m) => !num(m.weight) || +m.weight <= 0 || +m.weight > 100) || Math.abs(sum(ws) - 100) > 1e-7)
+        return '基础绩效与行为评价的权重合计须为 100%，选用项权重须大于 0。';
+      const comprehensive = p.metrics.filter(isComprehensive);
+      if (comprehensive.length > 1 || (comprehensive.length && Math.abs(sum(comprehensive) - 20) > 1e-7))
+        return '综合评价占本期绩效的 20%，请核对综合评价的权重。';
+    }
     for (const m of p.metrics) {
       const err = checkMetric(m);
       if (err) return m.name + '：' + err;
@@ -532,7 +540,8 @@
     return '';
   }
   function fixedSnapshots(metrics) {
-    return metrics.map(m => m.workbookMetric ? clone(m) : {...window.PerfFixedPool.snapshot(m.id), weight: m.weight});
+    return metrics.map(m => m.workbookMetric ? clone(m) : {...window.PerfFixedPool.snapshot(m.id), weight:m.weight,
+      ...(m.allocationGroup ? {allocationGroup:m.allocationGroup,groupWeight:m.groupWeight} : {})});
   }
   api.checkMetric = checkMetric;
   api.normalize = normalize;
@@ -799,9 +808,11 @@
       const base = prior.metrics.find(m => m.category === C[0] && m.fixedMetric);
       if (!base) continue;
       db.plans.unshift({...clone(prior), id:draftId, title:person.job + '月度绩效方案', org:store ? '全国' : person.org,
-        scope:person.scope, workflowOwner:store ? storeManager : regionManager, areaOverride:!store, regionElectives:!store, storeElectives:store, allocationVersion:1,
+        scope:person.scope, workflowOwner:store ? storeManager : regionManager, areaOverride:!store, regionElectives:!store, storeElectives:store, allocationVersion:2,
+        allocation:{version:2,fixedShare:60,flexShare:40,mode:store ? 'review' : 'mixed'},
         headOfficeItems:[base.id], handoffUnit:store ? window.PerfAdmin.storeTitle(person) : person.org, status:'草稿', priorIds:[prior.id],
-        version:(prior.version || 1)+1, metrics:[{...clone(base),weight:store ? 80 : 50}], people:[recipientSnapshot(person)],
+        version:(prior.version || 1)+1, metrics:[{...clone(base),allocationGroup:'fixed',groupWeight:100,weight:60},
+          {...window.PerfFixedPool.snapshot('fixed-manual-evaluation'),allocationGroup:'flex',groupWeight:store ? 100 : 50,weight:store ? 40 : 20}], people:[recipientSnapshot(person)],
         createdBy:business, handedOffAt:'演示交办', releasedAt:'',releasedBy:''});
       added=true;
     }
@@ -1346,7 +1357,7 @@
     return window.PerfRuleEditor.protectionRows(m.protection).slice(1).map(pair => pair.join('：')).join('；');
   }
   api.commissionBody = p => p.commissions?.length
-    ? '<h3>随方案下发的提成指标</h3>' + table(['提成指标', '固定公式', '单位', '适用月份', '口径版本'],
+    ? '<h3>提成</h3>' + table(['提成指标', '固定公式', '单位', '适用月份', '口径版本'],
       p.commissions.map(m => row([m.name, m.formula, m.unit, m.effectiveFrom + ' 至 ' + m.effectiveTo, 'V' + m.version].map(e))).join(''))
     : '';
   function hasMonthlyReadings(m) {
@@ -1395,13 +1406,29 @@
     return metrics.length ? '<details class="pa-source-notes"><summary>查看岗位汇总公式及其他口径（' + metrics.length + '）</summary>' +
       table(['项目', '清单口径'], metrics.map(m => row([e(m.name), e(m.formula)])).join('')) + '</details>' : '';
   }
-  function planBody(c, p) {
+  function viewRecipients(root, people, context) {
+    const roster = new Map(context.visiblePeople.map(person => [person.id, person]));
+    window.PlanRecipients.mount(root, {
+      people:people.map(snapshot => {
+        const person = {...roster.get(snapshot.id), ...snapshot};
+        return {...person, organization:personOrganization(person)};
+      }),
+      readOnly:true, preview:true,
+    });
+  }
+  function planBody(c, p, interactive = false) {
+    const a = p.allocation?.version === 2 ? p.allocation : null;
+    const title = {fixed:'固定绩效',flex:'弹性和综合评分'};
+    const shares = a ? '<p class="pa-note">固定绩效 ' + e(a.fixedShare) + '% · 弹性和综合评分 ' +
+      e(a.flexShare) + '%</p>' : '';
+    const headers = a ? ['指标','分类','所属部分','组内权重','占总绩效','计分口径'] : ['指标','分类','权重','计分口径'];
     const data = p.metrics
       .map((m) =>
         row([
           e(m.name),
           e(m.category),
-          weighted(m) ? e(m.weight) + '%' : '—',
+          ...(a ? [e(title[m.allocationGroup] || '—'), num(m.groupWeight) ? e(m.groupWeight)+'%' : '—'] : []),
+          weighted(m) && num(m.weight) ? e(m.weight) + '%' : '—',
           e(
             m.workbookMetric ? m.formula : m.fixedMetric ? [m.formula, m.scoring].filter(Boolean).join('；') : m.protection ? protectionSummary(m) : hasMonthlyReadings(m) && !m.ruleRecord
               ? '实际值 ÷ 本期目标（大数据按考核月、人员提供）' : m.ruleRecord
@@ -1415,7 +1442,7 @@
         ]),
       )
       .join('');
-    return `<p class="pa-note">${e([p.month, p.audience ? scopeLabel(p) : p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${table(['指标', '分类', '权重', '计分口径'], data)}${referenceTable(p.metricReferences || [])}${api.commissionBody(p)}<h3>下发记录</h3>${table(
+    return `<p class="pa-note">${e([p.month, p.audience ? scopeLabel(p) : p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${shares}${table(headers, data)}${referenceTable(p.metricReferences || [])}${api.commissionBody(p)}<h3>下发记录</h3>${interactive ? '<div data-receipt-roster></div>' : table(
         ['接收人员', '人员编号', '任职组织', '下发状态'],
         scoped(c, p)
           .map((x) =>
@@ -1431,7 +1458,7 @@
   }
   function planDetail(c, p) {
     if (p && ([business,'后台HRBP'].includes(c.role) || scoped(c, p).length))
-      c.modal(p.title, planBody(c, p));
+      c.modal(p.title, planBody(c,p,true), d => viewRecipients(d.querySelector('[data-receipt-roster]'), scoped(c,p), c));
   }
   api.personalPlanBody = (c, planId) => {
     const personId = window.PFIdentity?.employeeId();
@@ -1458,8 +1485,8 @@
     let unit = originalAudience.unit;
     if (assignedStore?.store && unit === allUnits) unit = unitOf({...assignedStore,scope:storeScope});
     let level = source.scope || '', audienceChanged = false, regionChanged = false;
-    let storeElectives = !!source.storeElectives, regionElectives = !!source.regionElectives;
-    const locked = new Set(localOwner ? source.headOfficeItems || [] : []);
+    const model = window.PerfPlanAllocation;
+    let allocation;
     const jobs = new Map();
     for (const row of [...(window.PerfNationalMetrics?.jobs || []), ...eligible, ...(source.job ? [source] : [])]) {
       const key = grp(row);
@@ -1476,8 +1503,11 @@
       participants = (key=chosen) => eligible.filter(x => grp(x) === key && matchesAudience({regions,unit}, x) &&
         (jobs.get(key).scope !== regional || (x.performanceOrgLevel === '小区' && x.district && !x.store)) &&
         (!localOwner || source.people.some(person => person.id === x.id))),
-      originalUnmatched = rows => localOwner || regionChanged || !retainsOriginal() ? [] :
-        activePeople(source).filter(person => !rows.some(row => row.id === person.id)),
+      originalUnmatched = rows => {
+        if (localOwner || regionChanged || !retainsOriginal()) return [];
+        const ids = new Set(rows.map(row => row.id));
+        return activePeople(source).filter(person => !ids.has(person.id));
+      },
       catalogItems = () => {
         const fromSheet = jobMetrics(group()).filter(isScoreItem).map(m => workbookItem(m, group()));
         if (fromSheet.length) return fromSheet;
@@ -1502,30 +1532,6 @@
         if (evaluation) items.push({...clone(evaluation), weight:20});
       }
     }
-    // Rebalance an already complete allocation. Incomplete drafts keep their entered weights.
-    function resizeOtherWeights(before, after) {
-      const fixedWeight = sum(items.filter(m => locked.has(m.id) && weighted(m) && !isComprehensive(m)));
-      before -= fixedWeight;
-      after -= fixedWeight;
-      if (after <= 0 || before <= 0) return;
-      const allocated = items.filter(m => weighted(m) && !isComprehensive(m) && !locked.has(m.id));
-      if (allocated.some(m => !num(m.weight) || +m.weight <= 0) || Math.abs(sum(allocated) - before) > 1e-7) return;
-      const shares = allocated.map(m => {
-        const raw = +m.weight * after * 100 / before;
-        return {metric:m, cents:Math.max(1, Math.floor(raw)), remainder:raw - Math.floor(raw)};
-      });
-      let difference = after * 100 - shares.reduce((total, s) => total + s.cents, 0);
-      shares.sort((a,b) => difference >= 0 ? b.remainder - a.remainder : a.remainder - b.remainder);
-      for (const part of shares) {
-        if (difference > 0) { part.cents += 1; difference -= 1; }
-        else if (difference < 0 && part.cents > 1) {
-          const reduction = Math.min(-difference, part.cents - 1);
-          part.cents -= reduction;
-          difference += reduction;
-        }
-      }
-      for (const part of shares) part.metric.weight = part.cents / 100;
-    }
     const audienceFields = '<div class="pa-form-grid pa-plan-audience" data-plan-audience><div data-plan-regions></div>' +
       field('组织','<select name="planOrganization" required></select>') + '<div data-plan-jobs></div></div>' +
       '<div data-legacy-audience></div><div data-plan-job-tabs></div>';
@@ -1540,33 +1546,79 @@
             const rows = participants();
             const unmatched = originalUnmatched(rows);
             if (!selectedPeople) selectedPeople = rows.map((p) => p.id);
-            q('[data-people]').innerHTML = '<p class="pa-note">名册来源：组织中台</p>' + ([...rows,...unmatched]
-              .map(
-                (p) =>
-                  `<label style="display:inline-block;margin:3px 12px 3px 0"><input type="checkbox" name="recipients" value="${e(p.id)}" ${selectedPeople.includes(p.id) ? 'checked' : ''} ${localOwner ? 'disabled' : ''}>${e(p.name)}（${e(p.id)}） · ${e(personOrganization(p))}${unmatched.includes(p) ? ' · 当月任职待核对' : ''}${p.concurrentJob ? ' · 兼岗：' + e(p.concurrentJob) : ''}</label>`,
-              )
-              .join('') || '<p class="pa-note">本月暂无可接收此岗位方案的人员，可先保存草稿。</p>');
+            window.PlanRecipients.mount(q('[data-people]'), {
+              people:[...rows.map(p => ({...p,organization:personOrganization(p)})),
+                ...unmatched.map(p => ({...p,organization:personOrganization(p),unmatched:true}))],
+              selectedIds:selectedPeople, readOnly:localOwner,
+              onChange:ids => { selectedPeople = ids; automaticPeople = false; },
+            });
           };
-        const share = () => group().scope === regional ? (regionElectives ? 50 : 0) : (storeElectives ? 20 : 0);
-        function drawRouting() {
-          const target = q('[data-plan-routing]');
-          const g = group(), area = g.scope === regional, portion = area ? 50 : 20;
-          const assignee = area || isStoreLead(g) ? '大区总' : '1+N店长';
-          if (localOwner) {
-            target.innerHTML = '<p class="pa-note">' + e(scopeLabel(source)) + ' · 总部已确定 ' + (100-portion) +
-              '%。请从岗位指标中选配其余 ' + portion + '%，完成后向名单中的人员下发。</p>';
-            return;
+        const groupTitle = {fixed:'固定绩效',flex:'弹性和综合评分'};
+        const modeTitle = {metrics:'弹性指标',review:'综合评分（评述）',mixed:'弹性指标＋综合评分（评述）'};
+        function setMode(mode) {
+          allocation.mode = mode;
+          items = items.filter(m=>m.allocationGroup !== 'flex' ||
+            mode !== 'none' && (isComprehensive(m) ? mode !== 'metrics' : mode !== 'review'));
+          if (!['review','mixed'].includes(mode)) return;
+          let evaluation = items.find(isComprehensive);
+          if (!evaluation) {
+            const available = policyChoices().find(isComprehensive);
+            if (!available) return;
+            evaluation = {...clone(available), allocationGroup:'flex', groupWeight:mode === 'review' ? 100 : ''};
+            items.push(evaluation);
           }
-          target.innerHTML = '<label><input type="checkbox" name="localElectives"' + (share() ? ' checked' : '') +
-            '> 预留 ' + portion + '% 由' + assignee + '自主配置</label><p class="pa-note">' + (share()
-              ? '总部配置 ' + (100-portion) + '%，再由' + assignee + '补充 ' + portion + '% 并下发。'
-              : area ? '总部配置统一指标后，交各大区总核对并下发。' : '总部配置全部指标后，由后台业务老师直接下发。') + '</p>';
-          q('[name=localElectives]').onchange = ev => {
-            const oldBudget = 100 - share();
-            if (area) regionElectives = ev.target.checked; else storeElectives = ev.target.checked;
-            if (share()) items = items.filter(m => !isComprehensive(m));
-            resizeOtherWeights(oldBudget,100-share());
+          if (mode === 'review') evaluation.groupWeight = 100;
+        }
+        function syncWeights() {
+          for (const item of items) if (weighted(item))
+            item.weight = model.overall(item.groupWeight, allocation[item.allocationGroup+'Share']);
+        }
+        function drawRouting() {
+          const area = group().scope === regional;
+          const assignee = area || isStoreLead(group()) ? '大区总' : '1+N店长';
+          const target = q('[data-plan-routing]');
+          const disabled = localOwner ? ' disabled' : '';
+          const shareInput = (key,label) => '<label>' + label + '<span class="pa-weight-input"><input name="' + key +
+            '" type="number" min="0" max="100" step="0.01" value="' + e(allocation[key]) + '"' + disabled + '><span>%</span></span></label>';
+          const modes = area ? ['metrics','review','mixed'] : ['review'];
+          const active = allocation.mode !== 'none';
+          target.innerHTML = '<fieldset class="pa-allocation"><legend>绩效构成</legend>' +
+            '<label><input type="checkbox" name="localElectives"' + (active ? ' checked' : '') + disabled + '> 启用弹性和综合评分</label>' +
+            '<div class="pa-allocation-groups">' + shareInput('fixedShare','固定绩效占比') +
+            shareInput('flexShare','弹性和综合评分占比') + (active ?
+              '<label>评分方式<select name="flexMode"' + (localOwner && !area ? ' disabled' : '') + '>' + modes.map(m=>'<option value="' + m + '"' +
+                (allocation.mode === m ? ' selected' : '') + '>' + modeTitle[m] + '</option>').join('') + '</select></label>' : '') + '</div>' +
+            '<p class="pa-note">' + (active ? assignee+'负责弹性和综合评分。' : area ? '固定绩效由总部配置，大区总核对后下发。' : '固定绩效由总部配置，后台业务老师直接下发。') + '</p></fieldset>';
+          if (f.elements.flexMode) f.elements.flexMode.onchange = event=>{
+            setMode(event.target.value); syncWeights(); draw();
+          };
+          if (localOwner) return;
+          const changeShare = (fixed, raw) => {
+            const other = fixed ? 'flexShare' : 'fixedShare', key = fixed ? 'fixedShare' : 'flexShare';
+            const v = raw === '' ? '' : Number(raw);
+            allocation[key] = v;
+            allocation[other] = num(v) && v >=0 && v <=100 ? pct(100-v) : '';
+            f.elements[other].value = allocation[other];
+            if (num(allocation.flexShare) && allocation.flexShare>0 && allocation.mode === 'none') setMode(area ? 'metrics' : 'review');
+            syncWeights();
+            draw();
+          };
+          for (const key of ['fixedShare','flexShare']) {
+            f.elements[key].oninput = event=>changeShare(key === 'fixedShare',event.target.value);
+            f.elements[key].onchange = () => {
+              if (allocation.fixedShare === 0) items = items.filter(m=>!weighted(m) || m.allocationGroup !== 'fixed');
+              if (allocation.flexShare === 0) setMode('none');
+              if ((allocation.mode !== 'none') !== active) drawRouting();
+              draw();
+            };
+          }
+          f.elements.localElectives.onchange = event => {
+            const on = event.target.checked;
+            if (!on) { allocation.fixedShare = 100; allocation.flexShare = 0; }
+            // The operator chooses the share; enabling a component does not assign a business weight.
+            setMode(on ? area ? 'metrics' : 'review' : 'none');
             drawRouting(); draw();
+            if (on) { f.elements.flexShare.focus(); f.elements.flexShare.select(); }
           };
         }
         function drawCommissions(selected = []) {
@@ -1577,99 +1629,91 @@
             e(m.name), e(m.formula), e(m.unit), e(m.effectiveFrom + ' 至 ' + m.effectiveTo),
           ])).join('');
           q('[data-commission-picker]').innerHTML = choices.length
-            ? '<fieldset><legend>随方案下发的提成指标</legend><p class="pa-note">勾选后随本版方案通知接收人员。提成按金额单独核算。</p>' +
+            ? '<fieldset><legend>提成</legend><p class="pa-note">勾选的提成随方案下发，金额单独核算。</p>' +
               table(['选择', '提成指标', '固定公式', '单位', '适用月份'], content) + '</fieldset>'
             : '';
         }
         const fields = () => new Map(window.PerfMetricBindings.numberFields(c, group().biz).map(field => [field.key, field]));
-        const drawTotal = () => {
-          const total = pct(sum(items.filter(weighted)));
-          const target = localOwner ? 100 : 100 - share();
-          const remaining = pct(target - total);
-          const label = remaining === 0 ? '已分配完成' : remaining > 0 ? '还需分配 ' + remaining + '%' : '需减少 ' + -remaining + '%';
+        function drawTotal() {
           const summary = q('[data-total]');
-          summary.hidden = !items.length;
-          const included = items.some(isComprehensive);
-          const breakdown = included ? '综合评价 20% ＋ 其他计权项 ' + pct(total - 20) + '%' : '';
-          const context = share() ? '总部固定 ' + (100-share()) + '% ＋ ' + (group().scope === regional || isStoreLead(group()) ? '大区' : '门店') + '自主 ' + share() + '%' : breakdown;
-          summary.innerHTML = (localOwner || !share() ? '权重合计' : '总部已分配') + ' <strong>' + total + '%</strong><small>' + context + '</small><span>' + label + '</span>';
-        };
-        const draw = () => {
-          const rows = jobMetrics(group());
-          const available = catalogItems();
-          const allPolicies = policyChoices();
-          const evaluation = items.find(isComprehensive) || allPolicies.find(isComprehensive);
-          const inPlan = items.some(isComprehensive);
-          const storeJob = group().scope === '一线（1+N）';
-          const owner = storeJob && !isStoreLead(group()) ? '1+N店长（总经理）' : '所属大区';
-          const evaluationName = storeJob && !isStoreLead(group()) ? '店长综合评价' : '大区综合评价';
-          const box = q('[data-evaluation]');
-          box.hidden = !localOwner && !inPlan;
-          box.innerHTML = '<div><strong>个人综合评价' + (inPlan ? ' · 20%' : '') +
-            '</strong><small>' + owner + '对每位员工评分' +
-            (rows.some(managerScoreSource) ? '，' + (group().job === 'IDCC专员' ? 'D06 店长评分' : 'M24 店长评定系数') + '与本项共用一次评分' : '') +
-            (inPlan ? '，其余计权项合计 80%。' : '，可按本期方案选配。') + '</small></div>' +
-            '<button type="button" data-evaluation-toggle aria-pressed="' + inPlan + '"' + (evaluation && !locked.has(evaluation.id) ? '' : ' disabled') +
-            '>' + (inPlan ? '移除综合评价' : '添加' + evaluationName + '（20%）') + '</button>';
-          q('[data-evaluation-toggle]').onclick = () => {
-            if (inPlan) {
-              items = items.filter(m => !isComprehensive(m));
-              resizeOtherWeights(80, 100);
-            } else if (evaluation) {
-              resizeOtherWeights(100, 80);
-              items.push({ ...clone(evaluation), weight: 20 });
-            }
-            draw();
-            q('[data-evaluation-toggle]').focus();
-          };
-          const policies = allPolicies.filter(m => !isComprehensive(m));
-          const previous = (retainsOriginal() ? source.metrics || [] : []).filter(m => !m.workbookMetric && m.category === C[0] && !available.some(item=>item.id===m.id));
-          const choices = [...available, ...previous, ...policies];
-          function optionRow(m) {
-            const current = items.find(item => item.id === m.id);
-            const check = '<input type="checkbox" data-use="' + e(m.id) + '" aria-label="纳入' + e(m.name) + '"' +
-              (current ? ' checked' : '') + (locked.has(m.id) ? ' disabled' : '') + '>';
-            const name = '<strong class="pa-plan-name">' + e(m.name) + '</strong>' +
-              (locked.has(m.id) ? '<small class="pa-plan-category">后台已配置</small>' : m.note ? '<small class="pa-plan-category">' + e(m.note) + '</small>' : '');
-            const weight = !current || !weighted(m) ? '—' : isComprehensive(m) ? '20%' :
-              '<span class="pa-weight-input"><input type="number" min="0" max="100" step="0.01" data-weight="' +
-              e(m.id) + '" aria-label="' + e(m.name) + '权重" value="' + e(current.weight) + '"' + (locked.has(m.id) ? ' readonly' : '') + '><span>%</span></span>';
-            return row([check, name, planRule(m, fields()), weight]);
+          summary.hidden = true;
+          for (const key of ['fixed','flex']) {
+            const total = pct(items.filter(m=>weighted(m) && m.allocationGroup===key).reduce((n,m)=>n + (+m.groupWeight || 0),0));
+            const label = q('[data-group-total="'+key+'"]');
+            if (label) label.textContent = '组内合计 ' + total + '%';
           }
-          const headers = ['选用', '指标名称', '计算公式 / 计分口径', '权重'];
-          q('[data-items]').innerHTML = available.length ? table(headers, available.map(optionRow).join('')) :
-            '<p class="pa-note">三类岗位指标清单尚未列出该岗位可选的绩效指标。</p>';
-          q('[data-legacy]').innerHTML = previous.length ? '<h4>原方案已选指标</h4>' +
-            table(headers, previous.map(optionRow).join('')) : '';
-          q('[data-references]').innerHTML = referenceTable(rows.filter(m => !isScoreItem(m)));
-          const activePolicies = items.filter(m => m.category !== C[0] && !isComprehensive(m));
-          const policyBox = q('[data-policies]');
-          const open = policyBox.querySelector('details')?.open ?? false;
-          policyBox.innerHTML = policies.length ? '<details class="pa-source-notes"' + (open ? ' open' : '') +
-            '><summary>其他评价、保护与扣罚' + (activePolicies.length ? '（已选 ' + activePolicies.length + ' 项）' : '（选配）') + '</summary>' +
-            table(headers, policies.map(optionRow).join('')) + '</details>' : '';
+          for (const el of f.querySelectorAll('[data-effective]')) {
+            const current = items.find(m=>m.id === el.dataset.effective);
+            el.textContent = current && num(current.weight) ? current.weight+'%' : '—';
+          }
+        }
+        const draw = () => {
+          syncWeights();
+          const rows = jobMetrics(group()), available = catalogItems(), policies = policyChoices().filter(m=>!weighted(m));
+          const previous = (retainsOriginal() ? source.metrics || [] : []).filter(m=>!m.workbookMetric && weighted(m) &&
+            !isComprehensive(m) && !available.some(item=>item.id===m.id));
+          const choices = new Map([...available,...previous,...policies,...items].map(m=>[m.id,m]));
+          function optionRow(metric,key,editable) {
+            const current = items.find(m=>m.id===metric.id);
+            const isRequiredReview = isComprehensive(metric) && ['review','mixed'].includes(allocation.mode);
+            const check = editable && !isRequiredReview ? '<input type="checkbox" data-use="' + e(metric.id) + '" data-group="' + key +
+              '" aria-label="纳入' + e(metric.name) + '"' + (current ? ' checked' : '') + '>' : current ? '已纳入' : '—';
+            const weight = !current || !weighted(metric) ? '—' : !editable || isComprehensive(metric) && allocation.mode==='review' ?
+              (num(current.groupWeight) ? e(current.groupWeight)+'%' : '待配置') :
+              '<span class="pa-weight-input"><input type="number" min="0" max="100" step="any" data-weight="' +
+              e(metric.id) + '" aria-label="' + e(metric.name) + '组内权重" value="' + e(current.groupWeight) + '"><span>%</span></span>';
+            const effective = '<span data-effective="' + e(metric.id) + '">—</span>';
+            const name = '<strong class="pa-plan-name">' + e(isComprehensive(metric) ? modeTitle.review : metric.name) + '</strong>';
+            return row([check,name,planRule(metric,fields()),weight,effective]);
+          }
+          const headers = ['选用','指标名称','计算公式 / 计分口径','组内权重','占总绩效'];
+          function section(key) {
+            const share = allocation[key+'Share'];
+            if (key==='flex' && allocation.mode==='none') return '';
+            const current = items.filter(m=>weighted(m) && m.allocationGroup===key);
+            const editable = key === 'fixed' ? !localOwner : localOwner;
+            let options = current;
+            if (editable && num(share) && share>0) {
+              const candidates = key === 'fixed' || allocation.mode !== 'review' ? [...available,...previous] : [];
+              options = [...new Map([...candidates,...current].map(m=>[m.id,m])).values()]
+                .filter(m=>!items.some(v=>v.id===m.id && v.allocationGroup!==key));
+            }
+            const heading = '<header><h3>'+groupTitle[key]+' <small>占总绩效 '+(num(share)?e(share)+'%':'待配置')+'</small></h3>' +
+              (share>0 ? '<span data-group-total="'+key+'"></span>' : '')+'</header>';
+            let body = '';
+            if (share>0 && options.length) body=table(headers,options.map(m=>optionRow(m,key,editable)).join(''));
+            else body='<p class="pa-note">' + (!num(share) || +share===0 ? '设置占比后启用本部分。' :
+              key === 'flex' && !localOwner ? '下级办理时按所选方式配置本部分。' : '暂无可选计分项。') + '</p>';
+            return '<section class="pa-allocation-group" data-allocation-group="'+key+'">'+heading+body+'</section>';
+          }
+          q('[data-items]').innerHTML = section('fixed')+section('flex');
+          q('[data-evaluation]').hidden=true; q('[data-legacy]').replaceChildren();
+          q('[data-references]').innerHTML=referenceTable(rows.filter(m=>!isScoreItem(m)));
+          const box=q('[data-policies]'),open=box.querySelector('details')?.open;
+          const shown=localOwner ? items.filter(m=>!weighted(m)) : policies;
+          box.innerHTML=shown.length ? '<details class="pa-source-notes"'+(open?' open':'')+'><summary>保护与扣罚（选配）</summary>'+
+            table(['选用','项目','判定规则'],shown.map(m=>row([localOwner ? '已纳入' : '<input type="checkbox" data-use="'+e(m.id)+'" aria-label="纳入'+
+              e(m.name)+'"'+(items.some(x=>x.id===m.id)?' checked':'')+'>',e(m.name),planRule(m,fields())])).join(''))+'</details>' : '';
           for (const el of f.querySelectorAll('[data-use]')) el.onchange = () => {
-            const m = choices.find(choice => choice.id === el.dataset.use);
-            if (el.checked) items.push({ ...clone(m), weight: isComprehensive(m) ? 20 : weighted(m) ? m.weight ?? '' : 0 });
-            else items = items.filter(item => item.id !== m.id);
+            const m = choices.get(el.dataset.use);
+            if (el.checked) items.push(weighted(m) ? {...clone(m), allocationGroup:el.dataset.group,groupWeight:''} : clone(m));
+            else items = items.filter(item=>item.id !== m.id);
             draw();
           };
           for (const el of f.querySelectorAll('[data-weight]')) el.oninput = () => {
-            items.find(m => m.id === el.dataset.weight).weight = el.value === '' ? '' : Number(el.value);
+            const m=items.find(m=>m.id===el.dataset.weight);
+            m.groupWeight=el.value === '' ? '' : Number(el.value);
+            m.weight=model.overall(m.groupWeight,allocation[m.allocationGroup+'Share']);
             drawTotal();
           };
           drawTotal();
-        };
-        q('[data-people]').onchange = () => {
-          selectedPeople = Array.from(f.querySelectorAll('[name=recipients]:checked'), el => el.value);
-          automaticPeople = false;
         };
         const catalogueJobs = new Set((window.PerfNationalMetrics?.jobs || []).map(grp));
         const checkedCommissions = () => Array.from(f.querySelectorAll('[name=commission]:checked'), el => el.value);
         function rememberJob() {
           if (!chosen) return;
           drafts.set(chosen, {
-            items, selectedPeople, automaticPeople, title:f.elements.title.value, storeElectives, regionElectives,
+            items, selectedPeople, automaticPeople, title:f.elements.title.value, allocation:{...allocation},
             commissions:checkedCommissions(),
           });
         }
@@ -1694,19 +1738,26 @@
             const inherit = retainsOriginal();
             items = inherit ? clone(source.metrics || []) : [];
             refreshDraftMetrics(inherit && Boolean(source.workbookVersion || items.some(m=>m.workbookMetric)));
+            allocation = model.from(inherit ? source : group());
+            const snapshots = new Map((inherit ? source.metrics || [] : []).map(m=>[m.id,m]));
+            items = model.assign(items.map(m=>{
+              const saved = snapshots.get(m.id);
+              return saved?.allocationGroup ? {...m,allocationGroup:saved.allocationGroup,groupWeight:saved.groupWeight} : m;
+            }),inherit ? source : {},allocation);
+            if (allocation.flexShare > 0 && ['review','mixed'].includes(allocation.mode) && !items.some(isComprehensive))
+              setMode(allocation.mode);
             const savedPeople = inherit ? activePeople(source).map(p=>p.id) : null;
             const defaultList = !inherit || (!localOwner && (source.recipientSelectionMode ? source.recipientSelectionMode === 'all' :
               participants().every(p=>savedPeople.includes(p.id))));
             draft = {items, selectedPeople:savedPeople, automaticPeople:defaultList,
               title:inherit && source.title || group().job + '月度绩效方案',
-              storeElectives:inherit && !!source.storeElectives, regionElectives:inherit && !!source.regionElectives,
+              allocation:{...allocation},
               commissions:inherit ? (source.commissions || []).map(m=>m.id) : []};
           }
           items = draft.items;
           selectedPeople = draft.selectedPeople;
           automaticPeople = draft.automaticPeople;
-          storeElectives = draft.storeElectives;
-          regionElectives = draft.regionElectives;
+          allocation = {...draft.allocation};
           f.elements.title.value = draft.title;
           drawRouting(); drawRecipients(); draw();
           drawCommissions(draft.commissions.map(id => ({id})));
@@ -1799,12 +1850,12 @@
           const audience = {regions:assignedRegion ? [assignedRegion] : [...savedRegions],unit};
           const oneRegion = audience.regions.length === 1 ? audience.regions[0] : national;
           const g = group(),
-            list = Array.from(f.querySelectorAll('[name=recipients]:checked')).map((el) => el.value),
+            list = new Set(selectedPeople),
             selectedCommissions = new Set(Array.from(f.querySelectorAll('[name=commission]:checked'), el => el.value)),
             candidates = participants(),
             priorIds = unique([...(rev ? [orig.id] : retainsOriginal() && !regionChanged ? predecessors(source) : []),
               ...(!localOwner ? c.db.plans.filter(v => v.month === c.month && v.status === '已下发' &&
-                grp(v) === chosen && activePeople(v).some(person => list.includes(person.id))).map(v => v.id) : [])]),
+                grp(v) === chosen && activePeople(v).some(person => list.has(person.id))).map(v => v.id) : [])]),
             record = {
               id: useOriginalId ? orig.id : id(),
               title: f.elements.title.value.trim(),
@@ -1812,9 +1863,10 @@
               org: localOwner || hasAssignment ? source.org : oneRegion,
               audience,
               areaOverride: localOwner || hasAssignment ? !!source.areaOverride : g.scope === regional && oneRegion !== national,
-              storeElectives: g.scope === storeScope && storeElectives,
-              regionElectives: g.scope === regional && regionElectives,
-              allocationVersion: 1,
+              storeElectives:g.scope === storeScope && allocation.flexShare > 0,
+              regionElectives:g.scope === regional && allocation.flexShare > 0,
+              allocationVersion:2,
+              allocation:{...allocation,mode:allocation.flexShare === 0 ? 'none' : allocation.mode},
               workflowOwner: localOwner ? c.role : headquarters,
               handoffUnit: localOwner ? source.handoffUnit : '',
               headOfficeItems: localOwner ? source.headOfficeItems : [],
@@ -1826,9 +1878,9 @@
               priorIds,
               revisionOf: rev ? orig.id : previousRevision || '',
               recipientSelectionMode:automaticPeople ? 'all' : 'selected',
-              people: [...candidates.filter(p => list.includes(p.id)).map(recipientSnapshot),
-                ...originalUnmatched(candidates).filter(p => list.includes(p.id)).map(clone)],
-              metrics: clone(items),
+              people: [...candidates.filter(p => list.has(p.id)).map(recipientSnapshot),
+                ...originalUnmatched(candidates).filter(p => list.has(p.id)).map(clone)],
+              metrics: clone(items.filter(m=>!weighted(m) || allocation[m.allocationGroup+'Share'] !== 0)),
               workbookVersion: '2026-12-02',
               metricReferences: jobMetrics(g).filter(m => !isScoreItem(m)),
               commissions: commissionChoices().filter(m => selectedCommissions.has(m.id)),
@@ -1850,7 +1902,7 @@
               err(invalid.name + '不在当前岗位可选的固定指标目录内，请移除或重新选择。');
               return;
             }
-            record.metrics = fixedSnapshots(items);
+            record.metrics = fixedSnapshots(record.metrics);
           }
           const overlap = c.db.plans.find(
             (p) =>
@@ -1911,7 +1963,9 @@
       buckets.get(unit).push(recipientSnapshot(person));
     }
     if (!buckets.size && !error) error = '请先选择本月接收人员。';
-    if (!error) {
+    if (!error && p.allocation?.version === 2) {
+      error = window.PerfPlanAllocation.validate(p,'handoff');
+    } else if (!error) {
       const fixed = (p.metrics || []).filter(weighted), quota = 100 - localShare(p);
       if (!fixed.length || fixed.some(m => !num(m.weight) || +m.weight <= 0 || isComprehensive(m)) ||
           Math.abs(sum(fixed) - quota) > 1e-7)
@@ -1922,12 +1976,13 @@
       error = '该岗位的接收人员已有方案正在办理，请先处理已有任务。';
     }
     const summary = table(['办理组织', '下一步', '接收人员'],
-      [...buckets].map(([unit, people]) => row([unit, next === regionManager ? (localShare(p) ? '大区总补充并下发' : '大区总核对并下发') : '店长选配并下发',
-        people.map(x => x.name).join('、')].map(e))).join(''));
+      [...buckets].map(([unit], index) => row([e(unit), next === regionManager ? (localShare(p) ? '大区总补充并下发' : '大区总核对并下发') : '店长选配并下发',
+        '<div data-handoff-roster="' + index + '"></div>'])).join(''));
     c.modal(handoffLabel(p), summary + '<p class="pa-note">员工将在方案正式下发后收到通知。</p><p class="pa-error" role="alert">' +
       e(error) + '</p><footer class="pa-actions">' + button('cancel','取消','') +
       '<button type="button" class="pa-primary" data-confirm-handoff' + (error ? ' disabled' : '') + '>确认交办</button></footer>', d => {
       d.querySelector('[data-cancel]').onclick = c.close;
+      [...buckets.values()].forEach((people,index) => viewRecipients(d.querySelector('[data-handoff-roster="' + index + '"]'), people, c));
       d.querySelector('[data-confirm-handoff]').onclick = () => {
         if (error || !canHandoff(c,p) || !c.db.plans.includes(p)) return;
         const assignments = [...buckets].map(([unit, people], index) => ({
@@ -1935,7 +1990,7 @@
           org:people[0].org, handedOffAt:now(),
           audience:{regions:[people[0].org],unit:next === storeManager ? unitOf(people[0]) : savedAudience(p).unit},
           regionElectives:p.scope === regional && localShare(p) > 0,
-          headOfficeItems:p.metrics.filter(m => !weighted(m) || +m.weight > 0).map(m => m.id), people,
+          headOfficeItems:p.metrics.filter(m => !weighted(m) || (p.allocation?.version === 2 ? m.allocationGroup === 'fixed' : +m.weight > 0)).map(m => m.id), people,
         }));
         c.db.plans.splice(c.db.plans.indexOf(p),1,...assignments);
         c.save(); c.close(); c.refresh(); c.toast?.('已交给' + next + '办理');
@@ -1979,7 +2034,7 @@
           )
             return m.name + '的适用规则已变更，请重新编辑草稿并保存。';
         }
-        if (localShare(p) && p.allocationVersion) {
+        if (localShare(p) && p.allocationVersion === 1) {
           const fixedIds = new Set(p.headOfficeItems || []);
           const fixed = p.metrics.filter(m => fixedIds.has(m.id) && weighted(m));
           if (Math.abs(sum(fixed) - (100-localShare(p))) > 1e-7) return '总部固定部分权重与本次分配不一致。';
@@ -1989,9 +2044,9 @@
     const errs = errors();
     const hasCommissions = plans.some(p => p.commissions?.length);
     const preview = table(
-      ['方案', '适用组织 / 岗位', '本次接收人员', ...(hasCommissions ? ['随方案下发的提成指标及公式'] : []), '校验'],
+      ['方案', '适用组织 / 岗位', '本次接收人员', ...(hasCommissions ? ['提成'] : []), '校验'],
       plans.map((p, i) => row([
-        e(p.title) + ' · V' + e(p.version) + (predecessors(p).length > 1 ? '<small>下发后替代 ' + predecessors(p).length + ' 个原版本</small>' : ''), e(p.scope) + ' / ' + e(p.job), e(p.people.map(x => [x.name, personOrganization(x)].filter(Boolean).join(' · ')).join('、') || '暂无接收人员'),
+        e(p.title) + ' · V' + e(p.version) + (predecessors(p).length > 1 ? '<small>下发后替代 ' + predecessors(p).length + ' 个原版本</small>' : ''), e(p.scope) + ' / ' + e(p.job), '<div data-preview-roster="' + i + '"></div>',
         ...(hasCommissions ? [(p.commissions || []).map(m => e(m.name) + ' · ' + e(m.formula)).join('<br>') || '—'] : []),
         e(errs[i] || '可下发'),
       ])).join(''),
@@ -2001,6 +2056,7 @@
       `${preview}<p class="pa-note">确认下发后，所选人员可在「我的绩效」查看本版本的指标和口径。修订版下发后生效，原版本可在「岗位方案通知」中查看。</p><p role="alert" class="pa-error"></p><footer class="pa-actions">${button('cancel', '取消', '')}<button data-confirm-release class="pa-primary" ${errs.some(Boolean) ? 'disabled' : ''}>确认下发（${plans.length} 个方案）</button></footer>`,
       (d) => {
         d.querySelector('[data-cancel]').onclick = () => c.close();
+        plans.forEach((p,index) => viewRecipients(d.querySelector('[data-preview-roster="' + index + '"]'), scoped(c,p), c));
         d.querySelector('[data-confirm-release]').onclick = () => {
           const msgs = errors().filter(Boolean);
           if (!c.isOpen('release') || msgs.length) {

@@ -561,7 +561,7 @@
               `<select name="apply" required><option value="">请选择</option><option value="否" ${t?.apply === false ? 'selected' : ''}>否，不适用</option><option value="是" ${needsTalk && !talk ? 'disabled' : ''} ${t?.apply ? 'selected' : ''}>是，按方案执行</option></select>`,
             )) +
         field(
-          '确认依据',
+          scored && x.pl.allocation?.version === 2 ? '评述及评分依据' : '确认依据',
           `<textarea name="why" rows="3" maxlength="1500" required>${e(t?.why || '')}</textarea>`,
         ),
       '确认并保存',
@@ -1081,12 +1081,23 @@
           x.r.log.map((z) => [e(z.at), e(z.role), e(z.text)]),
         )
       : note('暂无办理记录');
+  function planAllocationText(plan) {
+    const a = plan.allocation;
+    return a?.version === 2 ? note('固定绩效 ' + fmt(a.fixedShare) + '% · 弹性和综合评分 ' + fmt(a.flexShare) + '%') : '';
+  }
+  function metricWeight(plan, m) {
+    if (![base, behavior].includes(m.category) || !finite(m.weight)) return '—';
+    const effective = fmt(m.weight) + '%';
+    if (plan.allocation?.version !== 2 || !finite(m.groupWeight)) return effective;
+    const group = m.allocationGroup === 'flex' ? '弹性和综合评分' : '固定绩效';
+    return effective + '<small class="pa-plan-category">' + group + ' · 组内 ' + fmt(m.groupWeight) + '%</small>';
+  }
   function metricTable(c, x, withFix = false) {
     return table(
       [
         '考核项目',
         '分类',
-        '权重',
+        '占总绩效',
         '计分口径',
         '实际值 / 确认',
         '目标值',
@@ -1099,7 +1110,7 @@
       calc(x).ds.map(({ m, input, target, targetKind, score, part, msg, fixedReading }, i) => [
         e(m.name),
         e(m.category),
-        [base, behavior].includes(m.category) ? fmt(m.weight) + '%' : '—',
+        metricWeight(x.pl, m),
         e(
           m.workbookMetric ? m.formula : m.fixedMetric ? m.formula + '。' + m.scoring : m.category === base
             ? targetKind
@@ -1206,7 +1217,7 @@
       show = !own || ['已发布', '已归档'].includes(s),
       manage = mode === 'results' && c.role === '后台HRBP';
     const evidenceVisible = x.r.appeals.some(a => canReadAppealEvidence(c, x, a));
-    let content = note(`${c.month} · ${x.p.org} · ${x.p.job} · ${x.pl.title}`);
+    let content = note(`${c.month} · ${x.p.org} · ${x.p.job} · ${x.pl.title}`) + planAllocationText(x.pl);
     if (show) {
       content +=
         `<div class="pa-stats"><div class="pa-stat"><strong>${fmt(a.value)}</strong><span>最终绩效系数</span></div><div class="pa-stat"><strong>${fmt(a.amount)}</strong><span>单列扣罚金额（元）</span></div></div>` +
@@ -1411,7 +1422,7 @@
       const [id, i] = JSON.parse(el.dataset.prHandle);
       manual(c, id, i);
     });
-    const hs = ['考核对象', c.role === '区域总' ? '所属小区' : '组织', '项目', '权重', '确认人', '确认结果', '状态'],
+    const hs = ['考核对象', c.role === '区域总' ? '所属小区' : '组织', '项目', '占总绩效', '确认人', '确认结果', '状态'],
       data = f.data.map((x) => {
         const t = completed(x,x.m);
         return [
@@ -1607,9 +1618,9 @@
       '我的岗位方案',
       note(`${person.name} · ${person.job} · ${person.store || person.org}`) +
         `<h3>${e(pl.title)} · V${e(pl.version || 1)}</h3>` +
-        table(
-          ['考核项目', '类别', '权重'],
-          pl.metrics.map(m => [e(m.name), e(m.category), [base, behavior].includes(m.category) ? fmt(m.weight) + '%' : '—']),
+        planAllocationText(pl) + table(
+          ['考核项目', '类别', '占总绩效'],
+          pl.metrics.map(m => [e(m.name), e(m.category), metricWeight(pl, m)]),
         ) + window.PerfPlans.commissionBody(pl),
     ) + notifications;
     c.on('[data-pr-appeal]', 'click', () => appeal(c, x));
@@ -1738,7 +1749,7 @@
             if (!row.p) return [e(row.month),'—','—','—',e(row.note)];
             const a=row.calculated;
             const details='<details><summary>'+e(a.reason || '查看指标')+'</summary>'+
-              table(['指标','权重','试算系数','取数 / 计分情况'], a.ds.map(d=>[e(d.m.name),fmt(d.m.weight)+'%',fmt(d.score),e(d.msg)]))+'</details>';
+              table(['指标','占总绩效','试算系数','取数 / 计分情况'], a.ds.map(d=>[e(d.m.name),metricWeight(plan,d.m),fmt(d.score),e(d.msg)]))+'</details>';
             return [e(row.month),e(row.p.name),fmt(row.previous),fmt(a.value),details];
           }));
         };

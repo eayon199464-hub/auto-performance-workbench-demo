@@ -140,7 +140,7 @@
     const description = rule.note || (rule.inputs.length ? '按岗位清单取用' + rule.inputs.join('、') + '。' : '按该岗位考核清单的计分口径执行。');
     return {
       id: 'job-policy-' + index, name:rule.name, formula:rule.formula,
-      definition: managerScore ? description + ' 本项引用方案选配的 20% 综合评价，同一评分只计一次。' : description,
+      definition: managerScore ? description + ' 本项引用方案选用的综合评分，按该岗位方案的权重计入一次。' : description,
       category, scope:frontline, jobs:rule.roles,
       biz: rule.roles.every(job => mediaJobs.includes(job)) ? canonicalBiz(rule.biz, frontline, rule.roles[0]) : rule.biz,
     };
