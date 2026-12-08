@@ -1039,6 +1039,27 @@
   .pa-multi-menu .pa-multi-choice { min-height: 44px; }
 }
 .pa-multi-kind { margin-left: 5px; color: #5d6b80; font-size: 12px; font-weight: 400; }
+.pa-distribution-jobs {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 6px 22px; margin-top: 8px;
+}
+.pa-overlay label.pa-distribution-job {
+  display: flex; align-items: center; gap: 8px; min-height: 35px; margin: 0;
+}
+.pa-distribution-job > span:first-child { margin-right: auto; }
+.pa-overlay .pa-distribution-job input[type=checkbox] {
+  appearance: none; flex: none; position: relative; width: 34px; height: 20px;
+  padding: 0; margin: 0; border: 1px solid #7a899d; border-radius: 20px;
+  background: #7a899d; cursor: pointer;
+}
+.pa-overlay .pa-distribution-job input[type=checkbox]::after {
+  content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+  border-radius: 50%; background: white;
+}
+.pa-overlay .pa-distribution-job input[type=checkbox]:checked { border-color: var(--pa-blue); background: var(--pa-blue); }
+.pa-overlay .pa-distribution-job input[type=checkbox]:checked::after { left: 16px; }
+.pa-overlay .pa-distribution-job input[type=checkbox]:focus-visible { outline: 2px solid var(--pa-blue); outline-offset: 2px; }
+.pa-overlay .pa-distribution-job input[type=checkbox]:disabled { cursor: default; }
 .pa-multi-menu .pa-multi-all { margin-bottom: 3px; border-bottom: 1px solid #e5eaf1; border-radius: 0; }
 [data-plan-job-tabs]:has([data-plan-job-tab]) {
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;

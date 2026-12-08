@@ -4,6 +4,9 @@
   const api = (window.PerfPlans = {});
   const fixedMode = () => window.PerfMetricMode?.fixed === true;
   const fixedMetrics = () => window.PerfFixedPool.list();
+  // Older plan versions predate this setting and used the organization calibration workflow.
+  api.normalDistributionEnabled = plan => Boolean(plan) && plan.normalDistributionEnabled !== false;
+  const distributionLabel = plan => api.normalDistributionEnabled(plan) ? '开启' : '关闭';
   const commissions = window.PerfCommissionPool?.list() || [];
   const commissionIds = new Set(commissions.map(m => m.id));
   const isCommission = m => m?.category === '提成' || commissionIds.has(m?.id);
@@ -1442,7 +1445,7 @@
         ]),
       )
       .join('');
-    return `<p class="pa-note">${e([p.month, p.audience ? scopeLabel(p) : p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p>${shares}${table(headers, data)}${referenceTable(p.metricReferences || [])}${api.commissionBody(p)}<h3>下发记录</h3>${interactive ? '<div data-receipt-roster></div>' : table(
+    return `<p class="pa-note">${e([p.month, p.audience ? scopeLabel(p) : p.org, p.scope, p.job, 'V' + p.version, p.status].join(' / '))}</p><p>绩效正态分布 · ${distributionLabel(p)}</p>${shares}${table(headers, data)}${referenceTable(p.metricReferences || [])}${api.commissionBody(p)}<h3>下发记录</h3>${interactive ? '<div data-receipt-roster></div>' : table(
         ['接收人员', '人员编号', '任职组织', '下发状态'],
         scoped(c, p)
           .map((x) =>
@@ -1495,8 +1498,11 @@
     let chosen = source.job ? grp(source) : '';
     let selectedJobs = chosen ? [chosen] : [];
     const drafts = new Map();
+    const distributionByJob = new Map();
     const originalJob = chosen;
     const retainsOriginal = () => chosen === originalJob && !audienceChanged;
+    const distributionForJob = key => distributionByJob.get(key) ??
+      (key === originalJob && !audienceChanged && api.normalDistributionEnabled(orig));
     let items = [], selectedPeople = null, automaticPeople = true;
     const group = () => jobs.get(chosen),
       commissionChoices = () => window.PerfCommissionPool?.forPlan(c.month, group()) || [],
@@ -1534,7 +1540,7 @@
     }
     const audienceFields = '<div class="pa-form-grid pa-plan-audience" data-plan-audience><div data-plan-regions></div>' +
       field('组织','<select name="planOrganization" required></select>') + '<div data-plan-jobs></div></div>' +
-      '<div data-legacy-audience></div><div data-plan-job-tabs></div>';
+      '<div data-legacy-audience></div><div data-plan-distribution></div><div data-plan-job-tabs></div>';
     const formActions = footer(returnToPreview ? '保存并返回预览' : '保存草稿');
     const saveButtons = !returnToPreview && c.role === headquarters ? formActions.replace('</footer>',
       '<button type="submit" data-preview-draft>保存并预览</button></footer>') : formActions;
@@ -1558,6 +1564,28 @@
           };
         const groupTitle = {fixed:'固定绩效',flex:'弹性和综合评分'};
         const modeTitle = {metrics:'弹性指标',review:'综合评分（评述）',mixed:'弹性指标＋综合评分（评述）'};
+        const distributionBox = q('[data-plan-distribution]');
+        function drawDistribution() {
+          if (!selectedJobs.length) { distributionBox.replaceChildren(); return; }
+          const controls = selectedJobs.map(key => {
+            const job = e(jobs.get(key).job);
+            const enabled = distributionForJob(key);
+            return '<label class="pa-distribution-job"><span>' + job + '</span>' +
+              '<input type="checkbox" role="switch" aria-label="' + job + '绩效正态分布" data-distribution-job="' +
+              e(key) + '"' + (enabled ? ' checked' : '') + (localOwner ? ' disabled' : '') + '>' +
+              '<span data-switch-state>' + (enabled ? '开启' : '关闭') + '</span></label>';
+          });
+          distributionBox.innerHTML = '<fieldset><legend>绩效正态分布</legend>' +
+            '<p class="pa-note">开启后，该岗位人员在结果发布前参与分布校准。</p>' +
+            '<div class="pa-distribution-jobs">' + controls.join('') + '</div></fieldset>';
+        }
+        distributionBox.onchange = event => {
+          const control = event.target;
+          const key = control.dataset.distributionJob;
+          if (localOwner || !selectedJobs.includes(key)) return;
+          distributionByJob.set(key, control.checked);
+          control.parentElement.querySelector('[data-switch-state]').textContent = control.checked ? '开启' : '关闭';
+        };
         function setMode(mode) {
           allocation.mode = mode;
           items = items.filter(m=>m.allocationGroup !== 'flex' ||
@@ -1727,6 +1755,7 @@
           f.elements.title.disabled = !chosen;
           f.querySelectorAll('button[type=submit]').forEach(button=>{button.disabled=!chosen;});
           const tabs = q('[data-plan-job-tabs]');
+          drawDistribution();
           tabs.innerHTML = selectedJobs.length > 1 ? '<p class="pa-note">分别配置各岗位的指标和接收人，完成后统一保存。</p>' +
             selectedJobs.map(key => '<button type="button" data-plan-job-tab="' + e(key) + '" value="' + e(key) +
               '" aria-pressed="' + (key === chosen) + '">' + e(jobs.get(key).job) + '</button>').join('') : '';
@@ -1777,6 +1806,7 @@
           audienceChanged = true;
           selectedJobs = [];
           drafts.clear();
+          distributionByJob.clear();
           showJob('');
           err('');
         }
@@ -1794,6 +1824,7 @@
           } else {
             const staff = availableStaff();
             selectedJobs = selectedJobs.filter(key => staff.has(key) || catalogueJobs.has(key));
+            for (const key of distributionByJob.keys()) if (!selectedJobs.includes(key)) distributionByJob.delete(key);
             for (const [key,draft] of drafts) {
               if (!selectedJobs.includes(key)) { drafts.delete(key); continue; }
               const ids = new Set(participants(key).map(person=>person.id));
@@ -1830,7 +1861,10 @@
             disabled:!level || !regions.length || !canRetarget, onChange:values => {
               rememberJob();
               const added = values.find(key=>!selectedJobs.includes(key));
-              for (const key of selectedJobs) if (!values.includes(key)) drafts.delete(key);
+              for (const key of selectedJobs) if (!values.includes(key)) {
+                drafts.delete(key);
+                distributionByJob.delete(key);
+              }
               selectedJobs = values;
               showJob(added || (values.includes(chosen) ? chosen : values[0]));
               err('');
@@ -1875,6 +1909,7 @@
               headOfficeItems: localOwner ? source.headOfficeItems : [],
               scope: g.scope,
               job: g.job,
+              normalDistributionEnabled:distributionForJob(chosen),
               month: c.month,
               status: '草稿',
               version: Math.max(useOriginalId ? orig.version || 1 : 1, ...c.db.plans.filter(p => priorIds.includes(p.id)).map(p => (p.version || 1) + 1)),
@@ -2059,10 +2094,11 @@
     const errs = errors();
     const hasCommissions = plans.some(p => p.commissions?.length);
     const preview = table(
-      ['方案', '适用组织 / 岗位', '本次接收人员', ...(hasCommissions ? ['提成'] : []), '校验'],
+      ['方案', '适用组织 / 岗位', '绩效正态分布', '本次接收人员', ...(hasCommissions ? ['提成'] : []), '校验'],
       plans.map((p, i) => row([
         e(p.title) + ' · V' + e(p.version) + (predecessors(p).length > 1 ? '<small>下发后替代 ' + predecessors(p).length + ' 个原版本</small>' : ''),
-        e(p.scope) + ' / ' + e(p.job) + '<small class="pa-plan-category">' + e(scopeLabel(p)) + '</small>', '<div data-preview-roster="' + i + '"></div>',
+        e(p.scope) + ' / ' + e(p.job) + '<small class="pa-plan-category">' + e(scopeLabel(p)) + '</small>',
+        distributionLabel(p), '<div data-preview-roster="' + i + '"></div>',
         ...(hasCommissions ? [(p.commissions || []).map(m => e(m.name) + ' · ' + e(m.formula)).join('<br>') || '—'] : []),
         e(errs[i] || '可下发'),
       ])).join(''),
@@ -2129,7 +2165,8 @@
               prior.supersededPeople = unique([...(prior.supersededPeople || []), ...prior.people.filter(x => recipients.has(x.id)).map(x => x.id)]);
               if (activePeople(prior).length === 0) prior.status = '历史版本';
             }
-            Object.assign(p, { status: '已下发', releasedAt: now(), releasedBy: c.role });
+            Object.assign(p, { status: '已下发', releasedAt: now(), releasedBy: c.role,
+              normalDistributionEnabled: api.normalDistributionEnabled(p) });
           }
           c.save();
           c.close();
@@ -2187,8 +2224,8 @@
     if (c.role !== '小区') c.on('[data-p-export]', 'click', () =>
       c.csv(
         '岗位方案-' + c.month,
-        ['月份', '方案', '岗位', '组织类型', '方案适用范围', '办理组织', ...(districtView ? ['所属小区', '可见接收人员'] : []), '人数', '状态'],
-        rows.map((p) => [p.month, p.title, p.job, p.scope, appliesAt(p), p.handoffUnit || '—',
+        ['月份', '方案', '岗位', '绩效正态分布', '组织类型', '方案适用范围', '办理组织', ...(districtView ? ['所属小区', '可见接收人员'] : []), '人数', '状态'],
+        rows.map((p) => [p.month, p.title, p.job, distributionLabel(p), p.scope, appliesAt(p), p.handoffUnit || '—',
           ...(districtView ? [p.districts.join('、'), scoped(c,p).map(x => x.name).join('、')] : []),
           scoped(c, p).length, statusLabel(p)]),
       ),

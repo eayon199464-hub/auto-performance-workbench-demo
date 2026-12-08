@@ -788,23 +788,36 @@
   function calibrationSignature(rows) {
     return JSON.stringify(rows.map(x=>[x.key,calc(x).value]).sort((a,b)=>a[0].localeCompare(b[0])));
   }
+  function usesDistribution(row) {
+    return Boolean(row.pl) && window.PerfPlans.normalDistributionEnabled(row.pl);
+  }
+  function calibrationMembers(c,person,rows) {
+    const key=cohortKey(c.month,person);
+    return rows.filter(row=>usesDistribution(row) && cohortKey(c.month,row.p)===key);
+  }
   function calibrationState(c,x,cohort) {
     if (['已发布','已归档'].includes(x.r.state)) return x.r.distribution?.label || '历史已发布';
     if (x.r.state==='待月结') return '待核对初算结果';
     const policy=distributionPolicy(c,x.p);
     if (!validBands(policy)) return '待提供组织分布规则';
     if (!x.r.distribution || x.r.distribution.version!==policy.version) return '待组织校准';
-    const members=cohort || records(c).filter(row=>row.pl && cohortKey(c.month,row.p)===cohortKey(c.month,x.p));
+    const members=cohort || calibrationMembers(c,x.p,records(c));
     return x.r.distribution.members===calibrationSignature(members) && x.r.distribution.bands===JSON.stringify(policy.bands) && x.r.distribution.initial===calc(x).value ? '已校准' : '待组织校准';
+  }
+  function publishCalibrationIssue(c,x) {
+    if (!usesDistribution(x)) return '';
+    const state=calibrationState(c,x);
+    return state==='已校准' ? '' : state+'，请在组织结果页办理。';
   }
   function calibrationDialog(c,g,raw) {
     const first=g.xs[0], org=orgOf(first.p);
-    const all=raw.filter(x=>cohortKey(c.month,x.p)===cohortKey(c.month,first.p));
+    const all=calibrationMembers(c,first.p,raw);
+    if (!all.length) return;
     // Only the HQ result handler has the complete group roster. Local readers retain their existing scope.
     const manage=c.role==='后台HRBP';
     const visibleCount=all.length, title=first.p.scope==='区域中台'?'大区':'1+N 门店';
     c.modal('组织结果校准 · '+org,
-      note(c.month+' · '+title+' · 当前范围 '+visibleCount+' 人') +
+      note(c.month+' · '+title+' · 岗位方案已开启正态分布的人员共 '+visibleCount+' 人') +
       '<div data-calibration></div>', dialog=>{
       const box=dialog.querySelector('[data-calibration]');
       const policy=distributionPolicy(c,first.p);
@@ -822,16 +835,16 @@
           !bands.length ? '本组织的正式档位及比例待业务提供。' :
           remaining ? '向下取整后余 '+remaining+' 个名额，待确认余数归属。' :
           hasLegacy ? '已有正式结果缺少当时的档位，请先核对历史分布。' :
-          incomplete ? '请先核对本组织全部初算结果，并办结在途更正。' : '';
+          incomplete ? '请先核对参与校准人员的初算结果，并办结在途更正。' : '';
         box.innerHTML='<div class="pa-actions"><button type="button" data-sample>'+ (sample?'返回本组织':'试用校准示例')+'</button></div>'+
           (sample ? field('示例人数','<select data-sample-size><option value="5"'+(sampleSize===5?' selected':'')+'>5 人</option><option value="6"'+(sampleSize===6?' selected':'')+'>6 人（有余数）</option></select>') : '')+
           (notice?note(notice):'')+
           (bands.length ? table(['档位','分布比例','名额（向下取整）','已分配'],bands.map(b=>[
             e(b.label),fmt(b.ratio)+'%',quota(b.ratio,people.length),people.filter(p=>assignments[p.key]===b.label).length])):'')+
-          table(['员工','初算系数','办理状态','校准档位'],people.map((p,i)=>{
+          table(['员工','岗位','初算系数','办理状态','校准档位'],people.map((p,i)=>{
             const frozen=p.record && ['已发布','已归档'].includes(p.record.r.state);
             const selected=assignments[p.key] || '';
-            return [e(p.name),fmt(p.value),sample?'演练':e(p.record.r.state),canAssign && !frozen
+            return [e(p.name),sample?'示例岗位':e(p.record.pl.job),fmt(p.value),sample?'演练':e(p.record.r.state),canAssign && !frozen
               ? '<select data-grade="'+i+'" aria-label="'+e(p.name)+'的校准档位"><option value="">请选择</option>'+
                 bands.map(b=>'<option value="'+e(b.label)+'"'+(b.label===selected?' selected':'')+'>'+e(b.label)+'</option>').join('')+'</select>'
               : e(selected || '—')];
@@ -896,7 +909,7 @@
       x.r.state === from &&
       !pending(x) &&
       calc(x).value != null &&
-      (k !== 'publish' || calibrationState(c,x)==='已校准') &&
+      (k !== 'publish' || !publishCalibrationIssue(c,x)) &&
       (k !== 'archive' || !archiveWait(c, x));
     if (!eligible()) return;
     form(
@@ -1274,7 +1287,7 @@
     if (manage && s !== '已归档') {
       const k = Object.keys(stages).find((k) => stages[k][0] === s);
       if (k) {
-        const waiting = k === 'archive' ? archiveWait(c, x) : k === 'publish' && calibrationState(c,x)!=='已校准' ? calibrationState(c,x)+'，请在组织结果页办理。' : '';
+        const waiting = k === 'archive' ? archiveWait(c, x) : k === 'publish' ? publishCalibrationIssue(c,x) : '';
         content +=
           note(
             pending(x)
@@ -1523,7 +1536,7 @@
               e(x.p.job),
               fmt(a.value),
               fmt(a.amount),
-              e(x.r.state), e(x.r.distribution?.label || '—'),
+              e(x.r.state), e(x.r.distribution?.label || (usesDistribution(x) ? '—' : '该岗位已关闭正态分布')),
               btn('person', x.p.id, '查看明细'),
             ];
           }),
@@ -1587,7 +1600,7 @@
         note('系数区间和扣罚合计仅统计已核对、已发布或已归档人员。') +
           table(
             [...hs, '操作'],
-            rows.map((row, i) => [...row.map(e), btn('org', i, '查看人员结果')+(c.role==='后台HRBP' ? ' '+btn('calibrate',i,'组织校准') : '')]),
+            rows.map((row, i) => [...row.map(e), btn('org', i, '查看人员结果')+(c.role==='后台HRBP' && gs[i].xs.some(usesDistribution) ? ' '+btn('calibrate',i,'组织校准') : '')]),
           ),
         exportButton,
       )
