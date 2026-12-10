@@ -51,12 +51,22 @@
     db.staffFlowVersion=2;
     return true;
   }
-  function sync() {
-    const stored=localStorage.getItem(KEY)||'';
-    if(model && raw===stored) return model;
+  function readModel(stored) {
     if(stored){
       const data=JSON.parse(stored);
       if(data.schema!==2||!Array.isArray(data.centers)||!Array.isArray(data.catalog)) throw Error('组织预算数据无法读取。');
+      return data;
+    }
+    const legacy=localStorage.getItem(OLD);
+    const previous=legacy?JSON.parse(legacy):null;
+    if(previous&&!Array.isArray(previous.centers))throw Error('原门店台账无法读取。');
+    return BModel.initialize(previous);
+  }
+  function sync() {
+    const stored=localStorage.getItem(KEY)||'';
+    if(model && raw===stored) return model;
+    const data=readModel(stored);
+    if(stored){
       for(const center of data.centers){
         if(center.level==='后台' && center.owner==='一级专业负责人')center.owner=roles[center.level];
       }
@@ -64,13 +74,27 @@
       else {model=data;raw=stored;}
       return model;
     }
-    const legacy=localStorage.getItem(OLD);
-    const previous=legacy?JSON.parse(legacy):null;
-    if(previous&&!Array.isArray(previous.centers))throw Error('原门店台账无法读取。');
-    const data=BModel.initialize(previous);
     refreshWarnings(data);
     save(data);
     return data;
+  }
+  function planDirectory() {
+    const stored=localStorage.getItem(KEY)||'';
+    const data=model && raw===stored ? model : readModel(stored);
+    const positions=new Map(data.catalog.filter(job=>job.active && !job.openingBalance).map(job=>[job.id,job]));
+    const businessLines=new Set(BModel.lines);
+    const rows=[];
+    for(const center of data.centers) {
+      for(const line of center.lines || []) if(line.biz) businessLines.add(line.biz);
+      if(!center.region || !['区域','一线'].includes(center.level)) continue;
+      const scope=center.level==='区域' ? '区域中台' : '一线（1+N）';
+      const assigned=(center.jobs || []).map(position=>positions.get(position.jobId)).filter(Boolean);
+      for(const line of center.lines || []) {
+        if(line.biz) rows.push({biz:line.biz,region:center.region,scope,
+          jobs:assigned.filter(job=>job.biz===line.biz).map(job=>job.name)});
+      }
+    }
+    return {businessLines:[...businessLines],organizations:rows};
   }
   function save(data){
     const value=JSON.stringify(data);
@@ -313,5 +337,5 @@
       cash:!history&&s.biz===allBiz?total(centers,'costCap')-total(lines,'usedCost')-total(lines,'reservedCost'):null,historical:history,
       pending:history?0:centers.flatMap(c=>c.staffRequests).filter(r=>['awaitingHire','offered'].includes(r.status)&&match(r.biz)).length};
   }
-  window.BPortal={render,bind,identity,affiliation,home,canAccess:s=>roleNames.includes(actorOf(s)),dashboard,beforePersona,bindHome:fn=>{redraw=fn;}};
+  window.BPortal={render,bind,identity,affiliation,home,planDirectory,canAccess:s=>roleNames.includes(actorOf(s)),dashboard,beforePersona,bindHome:fn=>{redraw=fn;}};
 })();

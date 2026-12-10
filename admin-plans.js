@@ -1483,20 +1483,26 @@
     const originalAudience = savedAudience(source);
     const assignedStore = hasAssignment && ownerOf(source) === storeManager && source.people?.[0];
     const assignedRegion = assignedStore?.org || (hasAssignment && source.org !== national ? source.org : '');
-    const rosterRegions = unique([...eligible.map(p=>p.org), ...originalAudience.regions, assignedRegion]).filter(v=>v !== national);
-    let regions = !orig ? [] : assignedRegion ? [assignedRegion] : originalAudience.regions.includes(national) ? [...rosterRegions] : [...originalAudience.regions];
+    let organizationSource;
+    try { organizationSource = window.BPortal.planDirectory(); }
+    catch { c.toast?.('组织架构读取失败，请重新打开页面后再配置方案。'); return; }
+    const {businessLines, organizations:directory} = organizationSource;
+    const originalBusiness = source.job ? businessForJob(source) : '';
+    let planBusiness = originalBusiness;
+    const businessRegions = () => unique(directory.filter(row=>row.biz === planBusiness).map(row=>row.region));
+    let regions = !orig ? [] : assignedRegion ? [assignedRegion] : originalAudience.regions.includes(national) ? businessRegions() : [...originalAudience.regions];
     let unit = originalAudience.unit;
     if (assignedStore?.store && unit === allUnits) unit = unitOf({...assignedStore,scope:storeScope});
     let level = source.scope || '', audienceChanged = false, regionChanged = false;
     const model = window.PerfPlanAllocation;
     let allocation;
     const jobs = new Map();
-    for (const row of [...(window.PerfNationalMetrics?.jobs || []), ...eligible, ...(source.job ? [source] : [])]) {
+    const directoryJobs = directory.flatMap(row=>row.jobs.map(job=>({biz:row.biz,scope:row.scope,region:row.region,job})));
+    for (const row of [...(window.PerfNationalMetrics?.jobs || []), ...directoryJobs, ...eligible, ...(source.job ? [source] : [])]) {
       const key = grp(row);
       if (!jobs.has(key)) jobs.set(key, {biz:businessForJob(row), scope:row.scope, job:window.PerfNationalMetrics?.canonicalJob?.(row.job) || row.job});
     }
     let chosen = source.job ? grp(source) : '';
-    let planBusiness = jobs.get(chosen)?.biz || '';
     let selectedJobs = chosen ? [chosen] : [];
     const drafts = new Map();
     const distributionByJob = new Map();
@@ -1505,11 +1511,14 @@
     const distributionForJob = key => distributionByJob.get(key) ??
       (key === originalJob && !audienceChanged && api.normalDistributionEnabled(orig));
     let items = [], selectedPeople = null, automaticPeople = true;
+    const originalPeople = new Set(activePeople(source).map(person=>person.id));
+    const matchesDirectory = person => directory.some(row=>row.biz === planBusiness && row.region === person.org && row.scope === person.scope);
     const group = () => jobs.get(chosen),
       commissionChoices = () => window.PerfCommissionPool?.forPlan(c.month, group()) || [],
       participants = (key=chosen) => eligible.filter(x => grp(x) === key && matchesAudience({regions,unit}, x) &&
+        (matchesDirectory(x) || (retainsOriginal() && originalPeople.has(x.id))) &&
         (x.scope !== regional || window.PerfAdmin.isDistrictSubject(x)) &&
-        (!localOwner || source.people.some(person => person.id === x.id))),
+        (!localOwner || originalPeople.has(x.id))),
       originalUnmatched = rows => {
         if (localOwner || regionChanged || !retainsOriginal()) return [];
         const ids = new Set(rows.map(row => row.id));
@@ -1539,9 +1548,9 @@
         if (evaluation) items.push({...clone(evaluation), weight:20});
       }
     }
-    const audienceFields = '<div class="pa-form-grid pa-plan-audience" data-plan-audience><div data-plan-regions></div>' +
-      field('组织','<select name="planOrganization" required></select>') +
-      field('业务线','<select name="planBusiness" required></select>') + '<div data-plan-jobs></div></div>' +
+    const audienceFields = '<div class="pa-form-grid pa-plan-audience" data-plan-audience>' +
+      field('业务线','<select name="planBusiness" required></select>') + '<div data-plan-regions></div>' +
+      field('组织','<select name="planOrganization" required></select>') + '<div data-plan-jobs></div></div>' +
       '<div data-legacy-audience></div><div data-plan-distribution></div><div data-plan-job-tabs></div>';
     const formActions = footer(returnToPreview ? '保存并返回预览' : '保存草稿');
     const saveButtons = !returnToPreview && c.role === headquarters ? formActions.replace('</footer>',
@@ -1813,66 +1822,53 @@
           err('');
         }
         function availableStaff() {
-          return new Set(eligible.filter(p=>p.scope === level && matchesAudience({regions,unit},p) &&
+          return new Set(eligible.filter(p=>p.scope === level && businessForJob(p) === planBusiness &&
+            matchesDirectory(p) && matchesAudience({regions,unit},p) &&
             (level !== regional || window.PerfAdmin.isDistrictSubject(p))).map(grp));
         }
-        function inScopeJobs(staff, includeSelected = false) {
-          return [...jobs].filter(([key, job]) => job.scope === level &&
-            (catalogueJobs.has(key) || staff.has(key) || (includeSelected && selectedJobs.includes(key))));
-        }
         function changeRegions(values) {
-          rememberJob();
-          regions = values;
+          const allowed = businessRegions();
+          regions = values.filter(region=>allowed.includes(region));
+          level = '';
           regionChanged = true;
-          if (!regions.length) {
-            level = '';
-            planBusiness = '';
-            resetJobs();
-          } else {
-            const applicable = inScopeJobs(availableStaff()).filter(([, job]) => job.biz === planBusiness);
-            if (!applicable.length) planBusiness = '';
-            const keys = new Set(applicable.map(([key]) => key));
-            selectedJobs = selectedJobs.filter(key => keys.has(key));
-            for (const key of distributionByJob.keys()) if (!selectedJobs.includes(key)) distributionByJob.delete(key);
-            for (const [key,draft] of drafts) {
-              if (!selectedJobs.includes(key)) { drafts.delete(key); continue; }
-              const ids = new Set(participants(key).map(person=>person.id));
-              draft.selectedPeople = draft.automaticPeople ? [...ids] : draft.selectedPeople.filter(id=>ids.has(id));
-            }
-            showJob(selectedJobs.includes(chosen) ? chosen : selectedJobs[0]);
-            err('');
-          }
+          resetJobs();
           drawAudience();
         }
         function drawAudience() {
           const mount = window.PerfPlanPickers.mount;
           const legacyUnit = unit !== allUnits;
-          mount(q('[data-plan-regions]'), {name:'planRegions',label:'大区',placeholder:'请选择大区',allowSelectAll:true,
-            options:rosterRegions.map(value=>({value,label:value})), values:regions,
-            disabled:!canRetarget || legacyUnit, onChange:changeRegions});
+          const lines = canRetarget ? unique([...businessLines, !audienceChanged && originalBusiness]) : [planBusiness];
+          const businessSelect = f.elements.planBusiness;
+          businessSelect.innerHTML = opt(lines, planBusiness, lines.length ? '请选择业务线' : '暂无可选业务线');
+          businessSelect.disabled = !lines.length || !canRetarget || legacyUnit;
+          businessSelect.onchange = () => {
+            planBusiness = businessSelect.value;
+            changeRegions([]);
+          };
+          const optionsRegions = canRetarget ? unique([...businessRegions(), ...regions]) : regions;
+          mount(q('[data-plan-regions]'), {name:'planRegions',label:'大区',
+            placeholder:planBusiness && !optionsRegions.length ? '该业务线暂无可选大区' : '请选择大区',allowSelectAll:true,
+            options:optionsRegions.map(value=>({value,label:value})), values:regions,
+            disabled:!planBusiness || !optionsRegions.length || !canRetarget || legacyUnit, onChange:changeRegions});
           const organization = f.elements.planOrganization;
+          const availableLevels = new Set(directory.filter(row=>row.biz === planBusiness && regions.includes(row.region)).map(row=>row.scope));
+          if (level && !audienceChanged) availableLevels.add(level);
           organization.innerHTML = '<option value="">请选择组织</option>' +
-            '<option value="' + storeScope + '">1+N</option><option value="' + regional + '">区域</option>';
+            [storeScope,regional].filter(value=>availableLevels.has(value)).map(value=>
+              '<option value="' + value + '">' + (value === storeScope ? '1+N' : '区域') + '</option>').join('');
           organization.value = level;
-          organization.disabled = !regions.length || !canRetarget || legacyUnit;
+          organization.disabled = !regions.length || !availableLevels.size || !canRetarget || legacyUnit;
           organization.onchange = () => {
             level = organization.value;
-            planBusiness = '';
             resetJobs();
             drawAudience();
           };
           const staff = availableStaff();
-          const applicable = canRetarget ? inScopeJobs(staff, true) : selectedJobs.map(key => [key, jobs.get(key)]);
-          const lines = unique(applicable.map(([, job]) => job.biz));
-          const businessSelect = f.elements.planBusiness;
-          businessSelect.innerHTML = opt(lines, planBusiness, level && !lines.length ? '该范围暂无业务线' : '请选择业务线');
-          businessSelect.disabled = !regions.length || !level || !lines.length || !canRetarget;
-          businessSelect.onchange = () => {
-            planBusiness = businessSelect.value;
-            resetJobs();
-            drawAudience();
-          };
-          const options = applicable.filter(([, job]) => job.biz === planBusiness)
+          const assignedJobs = new Set(directoryJobs.filter(job=>job.biz === planBusiness && job.scope === level && regions.includes(job.region)).map(grp));
+          const applicable = canRetarget ? [...jobs].filter(([key, job]) => job.biz === planBusiness && job.scope === level &&
+            (catalogueJobs.has(key) || assignedJobs.has(key) || staff.has(key) || selectedJobs.includes(key))) :
+            selectedJobs.map(key => [key, jobs.get(key)]);
+          const options = applicable
             .map(([value, job]) => ({value,label:job.job,group:staff.has(value) ? '本月在岗' : '本月暂无接收人'}));
           mount(q('[data-plan-jobs]'), {name:'planJobs',label:'岗位',placeholder:'请选择岗位',options,values:selectedJobs,
             disabled:!planBusiness || !level || !regions.length || !canRetarget, onChange:values => {

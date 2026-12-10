@@ -990,10 +990,6 @@
 .pa-evaluation-option [aria-pressed=true] { color:#46536a; }
 .pa-weight-total { flex-wrap:wrap; }
 
-/* The plan audience has two checkbox pickers and a single organization selector. */
-.pa-overlay .pa-form-grid:has([data-plan-multi]) {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
 .pa-plan-multi { min-width: 0; }
 .pa-plan-multi > label { display: block; margin-bottom: 4px; }
 .pa-overlay .pa-multi-trigger {
@@ -1035,7 +1031,7 @@
 .pa-multi-heading { font-weight: 600; }
 .pa-multi-menu > [role=group] + [role=group] { border-top: 1px solid #e5eaf1; margin-top: 3px; }
 @media (max-width: 650px) {
-  .pa-overlay .pa-form-grid:has([data-plan-multi]) { grid-template-columns: minmax(0, 1fr); }
+  .pa-overlay .pa-plan-audience { grid-template-columns: minmax(0, 1fr); }
   .pa-multi-menu .pa-multi-choice { min-height: 44px; }
 }
 .pa-multi-kind { margin-left: 5px; color: #5d6b80; font-size: 12px; font-weight: 400; }
