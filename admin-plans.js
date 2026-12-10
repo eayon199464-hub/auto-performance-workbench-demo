@@ -1496,6 +1496,7 @@
       if (!jobs.has(key)) jobs.set(key, {biz:businessForJob(row), scope:row.scope, job:window.PerfNationalMetrics?.canonicalJob?.(row.job) || row.job});
     }
     let chosen = source.job ? grp(source) : '';
+    let planBusiness = jobs.get(chosen)?.biz || '';
     let selectedJobs = chosen ? [chosen] : [];
     const drafts = new Map();
     const distributionByJob = new Map();
@@ -1507,7 +1508,7 @@
     const group = () => jobs.get(chosen),
       commissionChoices = () => window.PerfCommissionPool?.forPlan(c.month, group()) || [],
       participants = (key=chosen) => eligible.filter(x => grp(x) === key && matchesAudience({regions,unit}, x) &&
-        (jobs.get(key).scope !== regional || (x.performanceOrgLevel === '小区' && x.district && !x.store)) &&
+        (x.scope !== regional || window.PerfAdmin.isDistrictSubject(x)) &&
         (!localOwner || source.people.some(person => person.id === x.id))),
       originalUnmatched = rows => {
         if (localOwner || regionChanged || !retainsOriginal()) return [];
@@ -1539,7 +1540,8 @@
       }
     }
     const audienceFields = '<div class="pa-form-grid pa-plan-audience" data-plan-audience><div data-plan-regions></div>' +
-      field('组织','<select name="planOrganization" required></select>') + '<div data-plan-jobs></div></div>' +
+      field('组织','<select name="planOrganization" required></select>') +
+      field('业务线','<select name="planBusiness" required></select>') + '<div data-plan-jobs></div></div>' +
       '<div data-legacy-audience></div><div data-plan-distribution></div><div data-plan-job-tabs></div>';
     const formActions = footer(returnToPreview ? '保存并返回预览' : '保存草稿');
     const saveButtons = !returnToPreview && c.role === headquarters ? formActions.replace('</footer>',
@@ -1814,16 +1816,23 @@
           return new Set(eligible.filter(p=>p.scope === level && matchesAudience({regions,unit},p) &&
             (level !== regional || window.PerfAdmin.isDistrictSubject(p))).map(grp));
         }
+        function inScopeJobs(staff, includeSelected = false) {
+          return [...jobs].filter(([key, job]) => job.scope === level &&
+            (catalogueJobs.has(key) || staff.has(key) || (includeSelected && selectedJobs.includes(key))));
+        }
         function changeRegions(values) {
           rememberJob();
           regions = values;
           regionChanged = true;
           if (!regions.length) {
             level = '';
+            planBusiness = '';
             resetJobs();
           } else {
-            const staff = availableStaff();
-            selectedJobs = selectedJobs.filter(key => staff.has(key) || catalogueJobs.has(key));
+            const applicable = inScopeJobs(availableStaff()).filter(([, job]) => job.biz === planBusiness);
+            if (!applicable.length) planBusiness = '';
+            const keys = new Set(applicable.map(([key]) => key));
+            selectedJobs = selectedJobs.filter(key => keys.has(key));
             for (const key of distributionByJob.keys()) if (!selectedJobs.includes(key)) distributionByJob.delete(key);
             for (const [key,draft] of drafts) {
               if (!selectedJobs.includes(key)) { drafts.delete(key); continue; }
@@ -1848,17 +1857,25 @@
           organization.disabled = !regions.length || !canRetarget || legacyUnit;
           organization.onchange = () => {
             level = organization.value;
+            planBusiness = '';
             resetJobs();
             drawAudience();
           };
           const staff = availableStaff();
-          const options = [];
-          for (const [value, g] of jobs) {
-            if (g.scope === level && (catalogueJobs.has(value) || staff.has(value) || selectedJobs.includes(value)))
-              options.push({value,label:g.job,group:g.biz + (staff.has(value) ? ' · 本月在岗' : ' · 本月暂无接收人')});
-          }
+          const applicable = canRetarget ? inScopeJobs(staff, true) : selectedJobs.map(key => [key, jobs.get(key)]);
+          const lines = unique(applicable.map(([, job]) => job.biz));
+          const businessSelect = f.elements.planBusiness;
+          businessSelect.innerHTML = opt(lines, planBusiness, level && !lines.length ? '该范围暂无业务线' : '请选择业务线');
+          businessSelect.disabled = !regions.length || !level || !lines.length || !canRetarget;
+          businessSelect.onchange = () => {
+            planBusiness = businessSelect.value;
+            resetJobs();
+            drawAudience();
+          };
+          const options = applicable.filter(([, job]) => job.biz === planBusiness)
+            .map(([value, job]) => ({value,label:job.job,group:staff.has(value) ? '本月在岗' : '本月暂无接收人'}));
           mount(q('[data-plan-jobs]'), {name:'planJobs',label:'岗位',placeholder:'请选择岗位',options,values:selectedJobs,
-            disabled:!level || !regions.length || !canRetarget, onChange:values => {
+            disabled:!planBusiness || !level || !regions.length || !canRetarget, onChange:values => {
               rememberJob();
               const added = values.find(key=>!selectedJobs.includes(key));
               for (const key of selectedJobs) if (!values.includes(key)) {
@@ -1875,7 +1892,7 @@
             (canRetarget ? ' ' + button('expand-legacy','重新选择适用范围') : '') + '</p>' : '';
           const expand = note.querySelector('[data-expand-legacy]');
           if (expand) expand.onclick = () => {
-            unit = allUnits; regions = []; level = ''; regionChanged = true;
+            unit = allUnits; regions = []; level = ''; planBusiness = ''; regionChanged = true;
             resetJobs(); drawAudience();
           };
         }
