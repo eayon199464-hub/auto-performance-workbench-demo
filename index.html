@@ -3,4 +3,16 @@
 .pa-modal.cash-modal{width:min(620px,95vw)}.cash-modal .pa-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:17px}.cashwide{grid-column:1/-1}.cashwide label{display:grid;gap:6px}.cashperson{color:#56677d}.cashperson strong,.cashsummary strong{color:#122842}.cashsummary{display:flex;justify-content:space-between;gap:10px;background:#f1f6fe;border-radius:6px;padding:14px;align-items:center;flex-wrap:wrap}.cashsummary [data-cashtotal]{color:#174dce;font-size:18px}.cash-modal .pa-form-grid .cashtalk{display:flex;align-items:center;flex-direction:row;gap:10px}.cash-modal .cashtalk input{flex:0 0 16px;margin:0}.cash-modal small{color:#5e6e84}.cash-modal textarea{width:100%}@media(max-width:640px){.cash-modal .pa-form-grid{grid-template-columns:1fr}}
 
 .cashcalc{background:#f2f6ff;border-radius:5px;padding:12px 15px;color:#244265;font-size:14px;display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:10px 0 16px}.cashcalc b{color:#154dd5;font-size:16px}
+
+/* Allow long scoring formulas and evidence to wrap while keeping weights readable. */
+.pa-modal:has(.pa-stats, [data-receipt-roster]) {width:min(1130px,100%)}
+.pa-modal:has(.pa-stats, [data-receipt-roster]) table {min-width:690px}
+.pa-modal:has(.pa-stats, [data-receipt-roster]) table td {white-space:normal;overflow-wrap:anywhere}
+.pa-modal:has(.pa-stats, [data-receipt-roster]) table td:first-child {min-width:136px}
+.pa-modal:has(.pa-stats, [data-receipt-roster]) table td:nth-child(2) {min-width:90px}
+.pa-modal:has(.pa-stats, [data-receipt-roster]) table td:nth-child(3) {min-width:72px}
+.pa-modal:has(.pa-stats, [data-receipt-roster]) table td:nth-child(9) {min-width:72px}
+.pa-modal:has(.pa-stats, [data-receipt-roster]) table td:nth-child(10) {min-width:115px}
+.pa-modal:has(.pa-stats, [data-receipt-roster]) table td button {white-space:nowrap}
+.pa-modal:has(.cashcalc) table td:nth-child(4) {white-space:normal;overflow-wrap:anywhere;min-width:180px}
 </style></head><body><div id="app"></div><noscript>请启用 JavaScript 以打开绩效运营工作台。</noscript></body></html>
