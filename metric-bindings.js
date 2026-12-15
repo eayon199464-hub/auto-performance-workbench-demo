@@ -46,7 +46,7 @@
     if (period === examplePeriod && person.id === 'E004' && person.biz === '市场')
       Object.assign(values, { demoMarketActual: 42, demoMarketTarget: 50 });
     if (period === examplePeriod && person.id === 'E121' && person.biz === '交付')
-      Object.assign(values, { demoDeliveryActual: 54, demoDeliveryTarget: 60 });
+      Object.assign(values, { demoDeliveryActual: 60, demoDeliveryTarget: 60 });
     if (period === examplePeriod && person.id === 'E122' && person.biz === '市场')
       Object.assign(values, { demoMarketActual: 48, demoMarketTarget: 50 });
     // Synthetic master-data examples. An actual period/subject receipt wins in rule-model.values.
@@ -192,5 +192,19 @@
       },
     );
   }
-  return { sourceFields, demoValues, jobs, numberFields, preview, values, ratio, exampleMetric, example };
+  // Demonstration of upstream decisions. No monetary policy is calculated by the browser.
+  function deductionReturn(month,person){
+    if(!person?.id||!/^\d{4}-\d{2}$/.test(month))return;
+    const cases={
+      E121:{biz:'交付',job:'交付体验专家',rows:[{ref:'D-001',item:'服务规范违规',reason:'当月 1 笔服务规范违规已核实（演示）',hit:true,cents:20000}]},
+      E122:{biz:'市场',job:'市场区域运营岗',rows:[{ref:'M-002',item:'业务报送超期',reason:'本月报送超期 1 次（演示）',hit:true,cents:10000}]},
+      E004:{biz:'市场',rows:[{ref:'M-004',item:'业务报送超期',reason:'按期完成',hit:false,cents:0}]},
+      E011:{biz:'销售',rows:[]},
+    };
+    const sample=month===examplePeriod?cases[person.id]:null;
+    // Demo only. Non-sample employees have an explicit completed empty return.
+    const applies=sample&&sample.biz===person.biz&&(!sample.job||sample.job===person.job);
+    return {month,employee:person.id,batch:'DEMO-'+month.replace('-',''),state:'已回传',rows:applies?sample.rows:[]};
+  }
+  return { deductionReturn, sourceFields, demoValues, jobs, numberFields, preview, values, ratio, exampleMetric, example };
 });

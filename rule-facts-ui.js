@@ -149,7 +149,7 @@
       )
         continue;
       rec.state = '待月结';
-      delete rec.calculationSnapshot;
+      delete rec.calculationSnapshot; delete rec.cashFreeze; delete rec.cashItems;
       delete rec.confirmed;
       delete rec.published;
       rec.log.unshift({

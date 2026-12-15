@@ -9,7 +9,7 @@
     library: '指标库',
     plans: '岗位方案与下发',
     tracking: '绩效过程跟踪',
-    tasks: '综合评价与扣罚',
+    tasks: '综合评价',
     results: '绩效结果管理',
     calendar: '考核时间配置',
     mine: '我的绩效',
@@ -49,7 +49,7 @@
     config: '方案配置',
     release: '方案下发',
     data: '业务值取数',
-    evaluation: '综合评价与扣罚确认',
+    evaluation: '综合评价确认',
     appeal: '员工申诉',
     appealReview: '申诉处理',
     correction: 'VHOME 更正申请',
@@ -58,7 +58,7 @@
     archive: '月结归档',
   };
   const fixedPool = window.PerfMetricMode?.fixed === true;
-  const storageKey = fixedPool ? 'performance.admin.fixed.v1' : 'performance.admin.v1';
+  const storageKey = fixedPool ? ('performance.admin.cash-split.v1.' + (window.previewManualCash?'later':'current')) : 'performance.admin.v1';
   const session = {
     role: '',
     month: '2026-11',
@@ -445,7 +445,7 @@
     links.push(demoLink({name:'业务老师下发统一方案',href:'#performance/jobs'},'business',month),
       demoLink({name:'门店选配与下发方案',href:'#performance/jobs'},'store',month),
       demoLink({name:'大区补充与下发方案',href:'#performance/jobs'},'region',month),
-      demoLink({name:'门店综合评价、谈话与扣罚确认',href:'#performance/tasks'},'store',month),
+      demoLink({name:'门店综合评价',href:'#performance/tasks'},'store',month),
       demoLink({name:'小区人员综合评价',href:'#performance/tasks'},'region',month));
     const main = {id:'performance', title:'绩效管理', links};
     const external = (role,slug) => session.options.workbenchModules(month,role,true).map(module =>
@@ -476,7 +476,7 @@
       metrics.unshift({label:'已下发方案', value:eligiblePlans.filter(plan => plan.status === '已下发').length,
         unit:'份', href:perfLink('plans').href});
     } else if (['后台业务老师', '区域总', '1+N店长'].includes(ctx.role)) {
-      metrics.unshift({label:'待办评价与扣罚', value:work.pendingTasks, unit:'项', href:perfLink('tasks').href});
+      metrics.unshift({label:'待办评价', value:work.pendingTasks, unit:'项', href:perfLink('tasks').href});
     } else if (permitted('plans') || personal) {
       metrics.unshift({label:personal ? '本人岗位方案' : '已下发方案', value:eligiblePlans.length,
         unit:'份', href:perfLink(personal ? 'mine' : 'plans').href});

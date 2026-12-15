@@ -458,6 +458,7 @@
       biz: job.biz, scope: job.scope, jobs: [job.job], weight: metric.weight ?? '' };
   }
   function checkMetric(m) {
+    if (m.category === C[2]) return '扣罚按大数据回传金额单列，请移除旧扣罚项。';
     if (m.workbookMetric) {
       const entry = jobMetrics({biz:m.biz, scope:m.scope, job:m.jobs[0]}).find(x => x.id === m.id);
       return entry && isScoreItem(entry) && entry.formula === m.formula ? '' : '请核对本岗位当前清单中的公式。';
@@ -770,14 +771,14 @@
       const workflowExample = recipients.some(p => ['E121','E122'].includes(p.id));
       const issued = workflowExample || recipients.some(p => ['E004', 'E011'].includes(p.id));
       const metrics = [{...window.PerfFixedPool.snapshot(metric), weight:workflowExample ? 80 : 100}];
-      if (workflowExample) for (const [id, weight] of [['fixed-manual-evaluation',20],['fixed-demo-penalty',0]]) {
+      if (workflowExample) for (const [id, weight] of [['fixed-manual-evaluation',20]]) {
         metrics.push({...window.PerfFixedPool.snapshot(id), weight});
       }
       db.plans.push({
         id: 'fixed-plan-' + month + '-' + person.id, title: person.job + '月度绩效方案', month,
         biz: person.biz, org: '全国', scope: person.scope, job: person.job,
         status: issued ? '已下发' : '草稿', people: recipients.map(recipientSnapshot),
-        metrics, version: 1,
+        metrics, version: 1, ...(workflowExample ? {normalDistributionEnabled:false}:{}),
         createdBy: business, releasedAt: issued ? '演示初始下发' : '', demo: true,
       });
     }
@@ -793,11 +794,11 @@
       const id = 'review-workflow-' + month + '-' + person.id;
       if (db.plans.some(plan => plan.id === id || (plan.month === month && plan.people?.some(row => row.id === person.id)))) continue;
       const basic = fixedMode() ? (person.store ? 'fixed-person-deliveries' : 'fixed-market-leads') : 'demo-base-' + person.biz;
-      const ids = [basic, fixedMode() ? 'fixed-manual-evaluation' : 'demo-behavior', fixedMode() ? 'fixed-demo-penalty' : 'demo-penalty'];
+      const ids = [basic, fixedMode() ? 'fixed-manual-evaluation' : 'demo-behavior'];
       const items = ids.map(id => db.metrics.find(m => m.id === id));
       if (items.some(m => !m)) continue;
       db.plans.push({id, month, title:person.job + '月度绩效方案', biz:person.biz, org:'全国', scope:person.scope,
-        job:person.job, status:'已下发', version:1, demo:true, createdBy:business, releasedAt:'演示初始下发',
+        job:person.job, status:'已下发', version:1, demo:true, normalDistributionEnabled:false, createdBy:business, releasedAt:'演示初始下发',
         people:[recipientSnapshot(person)], metrics:items.map((m,i) => ({...clone(m),weight:[80,20,0][i]}))});
       added = true;
     }
@@ -1529,7 +1530,7 @@
         if (fromSheet.length) return fromSheet;
         return c.db.metrics.filter(m => m.fixedMetric && m.category === C[0] && m.status === '可选用' && compatible(m, group()));
       },
-      policyChoices = () => c.db.metrics.filter(m => [C[1], C[2], C[3]].includes(m.category))
+      policyChoices = () => c.db.metrics.filter(m => [C[1], C[3]].includes(m.category))
         .map(m => resolveMetric(m, c.month, group()))
         .filter(m => compatible(m, group()) && !checkMetric(m));
     function refreshDraftMetrics(restoreSelection) {
@@ -1732,8 +1733,8 @@
           q('[data-evaluation]').hidden=true; q('[data-legacy]').replaceChildren();
           q('[data-references]').innerHTML=referenceTable(rows.filter(m=>!isScoreItem(m)));
           const box=q('[data-policies]'),open=box.querySelector('details')?.open;
-          const shown=localOwner ? items.filter(m=>!weighted(m)) : policies;
-          box.innerHTML=shown.length ? '<details class="pa-source-notes"'+(open?' open':'')+'><summary>保护与扣罚（选配）</summary>'+
+          const shown=(localOwner ? items : policies).filter(m=>m.category===C[1]);
+          box.innerHTML=shown.length ? '<details class="pa-source-notes"'+(open?' open':'')+'><summary>保护政策（选配）</summary>'+
             table(['选用','项目','判定规则'],shown.map(m=>row([localOwner ? '已纳入' : '<input type="checkbox" data-use="'+e(m.id)+'" aria-label="纳入'+
               e(m.name)+'"'+(items.some(x=>x.id===m.id)?' checked':'')+'>',e(m.name),planRule(m,fields())])).join(''))+'</details>' : '';
           for (const el of f.querySelectorAll('[data-use]')) el.onchange = () => {

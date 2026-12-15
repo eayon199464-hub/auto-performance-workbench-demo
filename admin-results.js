@@ -82,7 +82,7 @@
                       ? 0
                       : Math.round((+m.target || 50) * (n === 11 ? 1.22 : 0.94 + (n % 8) * 0.05));
               }
-            if ((p.id === 'E011' || p.id === 'E004') && (front(p) || window.PerfAdmin?.isDistrictSubject?.(p))) {
+            if ((['E011','E004','E121','E122'].includes(p.id)) && (front(p) || window.PerfAdmin?.isDistrictSubject?.(p))) {
               for (const m of pl.metrics) {
                 if (m.category === behavior)
                   r.manual[m.id] = {
@@ -102,10 +102,11 @@
               const hasSourceBindings = pl.metrics.some(m => m.fixedMetric || m.actualKey || usesRule(m));
               const initial = compute({ p, pl, r }, !hasSourceBindings);
               if (initial.value != null) {
-                r.state = '已发布';
-                r.published = '演示初始发布';
+                const published = p.id === 'E011' || p.id === 'E004';
+                r.state = published ? '已发布' : '已核对';
+                if (published) r.published = '演示初始发布';
                 r.calculationSnapshot = copy(initial);
-                r.log.push({ at: '演示初始发布', role: '后台HRBP', text: '本期示例核对并发布' });
+                r.log.push({at: published ? r.published : '演示初始核对', role: '后台HRBP', text: published ? '本期示例核对并发布' : '本期示例已核对'});
               }
             }
           }
@@ -114,6 +115,9 @@
         if (locked(x) && !r.calculationSnapshot) r.calculationSnapshot = copy(compute(x, true));
         // Older published fixed-formula snapshots kept the inputs only in each metric's calculation.
         const snapshot = r.calculationSnapshot;
+        // A missing monthly receipt may arrive after the coefficient has been reviewed.
+        if (snapshot && snapshot.systemCash == null && r.state === '已核对' && !r.cashFreeze)
+          snapshot.systemCash = acceptedRows(c.month, p);
         if (snapshot?.ds) for (const item of snapshot.ds) {
           if (!item.fixedReading || snapshot.rules?.some(rule => rule.evidenceOnly && rule.subject === item.m.name)) continue;
           const inputs = fixedInputRule(item.m, item.fixedReading);
@@ -147,7 +151,8 @@
     return { actual: actual.field, target: target.field, fixed: target.value };
   }
   function calc(x) {
-    return (x.r && locked(x) && x.r.calculationSnapshot) || compute(x, !!x.r && locked(x));
+    const data=(x.r && locked(x) && x.r.calculationSnapshot) || compute(x, !!x.r && locked(x));
+    return cashTotals(x,data);
   }
   function fixedInputRule(m, reading) {
     if (![base, floor].includes(m.category)) return null;
@@ -186,7 +191,6 @@
       weight = 0,
       minimum = null,
       fixedCoefficient = null,
-      debit = 0,
       amount = 0,
       reason = '';
     const store = window.PerfRuleStore,
@@ -219,7 +223,7 @@
       });
       return out;
     };
-    const ds = x.pl.metrics.map((m) => {
+    const ds = x.pl.metrics.filter(m => m.category !== penalty).map((m) => {
       const v = x.r.values[m.id],
         t = completed(x,m,historical);
       let score = null,
@@ -276,7 +280,7 @@
             if (out.status !== 'applied' || !finite(out.coefficient))
               throw Error(out.reason || '指标规则未产生系数');
             score = out.coefficient;
-            amount += out.amount || 0;
+
           } else if (m.category === base) {
             input = m.actualKey ? (values[m.actualKey] ?? null) : v;
             const bindings = [m.actualKey];
@@ -309,22 +313,13 @@
           if (!Number.isFinite(part)) throw Error('计分口径异常');
           total += part;
           msg = '已计算';
-        } else if (m.category === penalty || (m.category === floor && !m.protection)) {
+        } else if (m.category === floor && !m.protection) {
           if (!t) throw Error('待确认是否适用');
           input = t.apply ? '适用' : '不适用';
           if (t.apply) {
             if (!finite(m.adjustValue) || +m.adjustValue < 0) throw Error('调整口径待配置');
-            if (m.category === floor) {
-              minimum = Math.max(minimum ?? -Infinity, +m.adjustValue);
-              msg = '保底 ' + fmt(m.adjustValue);
-            } else if (money(m)) {
-              amount += +m.adjustValue;
-              msg = '单列 ' + fmt(m.adjustValue) + ' 元';
-            } else {
-              if (m.unit !== '系数') throw Error('扣罚单位待配置');
-              debit += +m.adjustValue;
-              msg = '减 ' + fmt(m.adjustValue);
-            }
+            minimum = Math.max(minimum ?? -Infinity, +m.adjustValue);
+            msg = '保底 ' + fmt(m.adjustValue);
           } else msg = '已确认不适用';
         } else if (m.category !== floor) throw Error('类别待配置');
       } catch (err) {
@@ -372,11 +367,12 @@
     }
     if (fixedCoefficient != null && minimum != null && fixedCoefficient < minimum)
       reason ||= '同月命中的固定系数低于保底系数，待核对';
-    if ((minimum != null || fixedCoefficient != null) && debit > 0) reason ||= '保护与扣罚同时触发，执行顺序待确认';
-    let coefficient = reason ? null : Math.max(fixedCoefficient ?? total, minimum ?? -Infinity) - debit;
+    let coefficient = reason ? null : total;
     const globals = historical
       ? []
-      : (store?.globalVersions(ruleMonth, x.p) || []).slice().sort((a, b) => a.rule.order - b.rule.order);
+      : (store?.globalVersions(ruleMonth, x.p) || [])
+          .filter(rec=>!rec.rule.branches?.every(b=>['amount','subtract'].includes(b.action?.type)))
+          .sort((a,b)=>a.rule.order-b.rule.order);
     if (new Set(globals.map((rec) => rec.rule.order)).size !== globals.length)
       reason ||= '适用全局规则的执行顺序重复';
     for (const rec of globals) {
@@ -399,50 +395,21 @@
       }
       const hit = out.trace?.find((t) => t.matched),
         audit = rules[rules.length - 1];
-      if (hit && ['amount', 'subtract'].includes(hit.action)) {
-        const token =
-          'rule-confirm:' +
-          JSON.stringify([
-            rec.id,
-            rec.version,
-            hit.branchId,
-            hit.action,
-            hit.operand,
-            audit.fields.map((v) => v.value),
-          ]);
-        audit.task = {
-          id: token,
-          name: rec.name,
-          category: penalty,
-          unit: hit.action === 'amount' ? '元' : '系数',
-          condition: hit.label,
-          adjustValue: hit.operand,
-        };
-        const confirmed = completed(x,audit.task,historical);
-        if (!confirmed) {
-          const approver = taskOwner(x.p,audit.task);
-          reason = approver ? '待' + approver + '确认规则扣罚' : assignPending;
-          audit.status = 'pendingApproval';
-          audit.reason = reason;
-          audit.after = audit.before;
-          continue;
-        }
-        audit.reason = confirmed.by + '：' + confirmed.why;
-        if (!confirmed.apply) {
-          audit.status = 'declined';
-          audit.after = audit.before;
-          continue;
-        }
+      if (hit && ['amount','subtract'].includes(hit.action)) {
+        audit.after = audit.before;
+        audit.status = 'skipped';
+        audit.reason = '扣罚只使用大数据回传金额';
+        continue;
       }
       coefficient = out.coefficient;
-      amount = out.amount;
     }
+    if (!reason) coefficient = Math.max(fixedCoefficient ?? coefficient, minimum ?? -Infinity);
     return {
       rules,
+      systemCash: acceptedRows(period,x.p),
       value: reason ? null : coefficient,
       reason,
       total,
-      debit,
       minimum,
       fixedCoefficient,
       amount,
@@ -459,7 +426,7 @@
     canFix = (c) => ['后台HRBP', '后台业务老师', '区域总', '1+N店长'].includes(c.role),
     canTask = (c, x, m) => c.visiblePeople.some(p => p.id === x.p.id) && c.role === taskOwner(x.p,m);
   function taskAction(c,x,m) {
-    if (!canTask(c,x,m) || locked(x)) return '';
+    if (m.category === penalty || !canTask(c,x,m) || locked(x)) return '';
     const t = completed(x,m);
     if (storePenalty(x.p,m) && !talkFor(x,m)) return t ? '修改确认' : '确认不适用';
     if (m.category === behavior) return t ? '修改评分' : '填写评分';
@@ -716,7 +683,7 @@
           z.state = '已同步';
           z.returnedAt = new Date().toISOString();
           x.r.state = '待月结';
-          delete x.r.calculationSnapshot;
+          delete x.r.calculationSnapshot; delete x.r.cashFreeze; delete x.r.cashItems;
           delete x.r.confirmed;
           delete x.r.published;
           delete x.r.distribution;
@@ -805,6 +772,8 @@
     return x.r.distribution.members===calibrationSignature(members) && x.r.distribution.bands===JSON.stringify(policy.bands) && x.r.distribution.initial===calc(x).value ? '已校准' : '待组织校准';
   }
   function publishCalibrationIssue(c,x) {
+    if(calc(x).amount==null)return '自动扣罚待回传，请核对当月大数据批次。';
+    if(laterCash&& cashOwner(x) && x.r.cashFreeze?.key!==x.key) return '请先由'+cashOwner(x)+'在本月扣罚中模拟绩效冻结。';
     if (!usesDistribution(x)) return '';
     const state=calibrationState(c,x);
     return state==='已校准' ? '' : state+'，请在组织结果页办理。';
@@ -842,7 +811,7 @@
           (bands.length ? table(['档位','分布比例','名额（向下取整）','已分配'],bands.map(b=>[
             e(b.label),fmt(b.ratio)+'%',quota(b.ratio,people.length),people.filter(p=>assignments[p.key]===b.label).length])):'')+
           table(['员工','岗位','初算系数','办理状态','校准档位'],people.map((p,i)=>{
-            const frozen=p.record && ['已发布','已归档'].includes(p.record.r.state);
+            const frozen=p.record && (p.record.r.cashFreeze || ['已发布','已归档'].includes(p.record.r.state));
             const selected=assignments[p.key] || '';
             return [e(p.name),sample?'示例岗位':e(p.record.pl.job),fmt(p.value),sample?'演练':e(p.record.r.state),canAssign && !frozen
               ? '<select data-grade="'+i+'" aria-label="'+e(p.name)+'的校准档位"><option value="">请选择</option>'+
@@ -865,7 +834,7 @@
           if(sample){message.textContent='校验通过。示例分布未写入本月绩效结果。';return;}
           if(!manage || !validBands(distributionPolicy(c,first.p)))return;
           const at=now(), members=calibrationSignature(all);
-          for(const x of all) if (x.r.state==='已核对') {
+          for(const x of all) if (x.r.state==='已核对' && !x.r.cashFreeze) {
             x.r.distribution={label:assignments[x.key],version:policy.version,bands:JSON.stringify(policy.bands),members,initial:calc(x).value,at,by:c.role};
             x.r.log.unshift({at,role:c.role,text:'组织校准 · '+org+' · '+assignments[x.key]});
           }
@@ -920,7 +889,7 @@
       label,
       () => {
         if (!eligible()) return '当前状态不允许此操作';
-        if (k === 'settlement') x.r.calculationSnapshot = copy(calc(x));
+        if (k === 'settlement') x.r.calculationSnapshot = copy(compute(x));
         x.r.state = to;
         if (k === 'publish') x.r.published = now();
         save(c, x, label);
@@ -1081,7 +1050,7 @@
         a.adjustedBy = c.role;
         a.adjustedAt = now();
         x.r.state = '待月结';
-        delete x.r.calculationSnapshot;
+        delete x.r.calculationSnapshot; delete x.r.cashFreeze; delete x.r.cashItems;
         delete x.r.published;
         delete x.r.confirmed;
         delete x.r.distribution;
@@ -1236,13 +1205,13 @@
     let content = note(`${c.month} · ${x.p.org} · ${x.p.job} · ${x.pl.title}`) + planAllocationText(x.pl);
     if (show) {
       content +=
-        `<div class="pa-stats"><div class="pa-stat"><strong>${fmt(a.value)}</strong><span>最终绩效系数</span></div><div class="pa-stat"><strong>${fmt(a.amount)}</strong><span>单列扣罚金额（元）</span></div></div>` +
+        `<div class="pa-stats"><div class="pa-stat"><strong>${fmt(a.value)}</strong><span>最终绩效系数</span></div><div class="pa-stat"><strong>${a.amount==null?"待回传":fmt(a.amount)}</strong><span>单列扣罚金额（元）</span></div></div>` +
         note(
           a.reason ||
-            `基础绩效与行为评价加权 ${fmt(a.total)}${a.fixedCoefficient != null ? '，保护固定系数 ' + fmt(a.fixedCoefficient) : ''}${a.minimum != null ? '，保护下限 ' + fmt(a.minimum) : ''}，扣减系数 ${fmt(a.debit)}。`,
+            `保护前加权系数 ${fmt(a.total)}${a.fixedCoefficient != null ? '，保护固定系数 ' + fmt(a.fixedCoefficient) : ''}${a.minimum != null ? '，保护下限 ' + fmt(a.minimum) : ''}。`,
         ) +
         (x.r.distribution && ['已发布','已归档','已核对'].includes(x.r.state) ? note('校准档位：'+x.r.distribution.label+' · '+x.r.distribution.at) : '') +
-        metricTable(c, x, mode, mode === 'tracking') +
+        formulaLine(x)+cashLines(x)+metricTable(c, x, mode, mode === 'tracking') +
         ruleDetail(c, x, a, mode);
     } else {
       content += note('本期结果尚未发布。');
@@ -1418,7 +1387,7 @@
           .map((m, i) => ({ ...x, m, i }))
           .filter(
             (y) =>
-              [behavior, penalty, floor].includes(y.m.category) && !y.m.protection &&
+              [behavior, floor].includes(y.m.category) && !y.m.protection &&
               (c.role === '后台HRBP' || canTask(c, x, y.m)),
           ),
       );
@@ -1454,12 +1423,12 @@
     return (
       f.box +
       card(
-        '综合评价与扣罚',
+        '综合评价',
         note(({
           '区域总':'评定所辖小区人员的综合评价，以及由本大区负责的 1+N 店长本人综合评价。',
-          '1+N店长':'方案包含综合评价时，由店长为本店员工评分。拟扣罚时，店长先与员工谈话，登记双方确认的结论，再确认扣罚。',
-          '后台业务老师':'确认区域中台扣罚事项。员工的指标申诉可在「绩效结果管理」办理。',
-        }[c.role] || '门店综合评价由店长评分，区域中台综合评价由所属大区评分。门店扣罚由店长（1+N总经理）确认，区域中台扣罚由后台业务部门确认。') + ' 办理时间：' + c.windowText('evaluation')) +
+          '1+N店长':'店长为本店员工评分。自动扣罚金额请在「绩效结果管理」查看。',
+          '后台业务老师':'自动扣罚和员工申诉请在「绩效结果管理」查看。',
+        }[c.role] || '门店综合评价由店长评分，区域中台综合评价由所属大区评分。自动扣罚由大数据判定。') + ' 办理时间：' + c.windowText('evaluation')) +
           table(
             [...hs, '操作'],
             data.map((row, i) => {
@@ -1478,7 +1447,7 @@
               ];
             }),
           ),
-        exports(c, '综合评价与扣罚', hs, data),
+        exports(c, '综合评价', hs, data),
       )
     );
   }
@@ -1501,6 +1470,151 @@
     const change = Object.hasOwn(a, 'after') ? display(a.before) + ' → ' + display(a.after) : '';
     return [a.reply, change, a.adjustment, a.sourceRef, a.batch].filter(Boolean).join(' · ') || '—';
   }
+  // Offline preview. Each response represents a complete, already adjudicated monthly return.
+  const laterCash = window.previewManualCash;
+  const yuan=cents=>cents==null?'待回传':'¥'+(cents/100).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const cashOwner=x=>front(x.p)?'1+N店长':x.p.scope==='区域中台'?'后台业务老师':'';
+  const sumCents=lines=>lines.reduce((sum,l)=>sum+l.cents,0);
+  function acceptedRows(month,person){
+    const feed=window.PerfMetricBindings?.deductionReturn?.(month,person);
+    if(!feed) return null;
+    if(feed.state!=='已回传'||feed.month!==month||feed.employee!==person.id||!feed.batch||!Array.isArray(feed.rows))return null;
+    const unique=new Map();
+    for(const v of feed.rows){
+      if(!v || typeof v.ref!=='string' || !v.ref.trim() || typeof v.hit!=='boolean')return null;
+      if(unique.has(v.ref)&&JSON.stringify(unique.get(v.ref))!==JSON.stringify(v))return null;
+      if(v.hit&&(!Number.isSafeInteger(v.cents)||v.cents<0||!v.item))return null;
+      if(!v.hit && v.cents!=null && v.cents!==0)return null;
+      unique.set(v.ref,v);
+    }
+    return [...unique.values()].filter(v=>v.hit&&v.cents>0).map(v=>({...v,batch:feed.batch}));
+  }
+  function cashTotals(x,base){
+    const rows=base.systemCash;
+    if (!Array.isArray(rows)) return {...base,autoYuan:null,manualYuan:0,amount:null};
+    const automatic=sumCents(rows);
+    const manual=laterCash && x.r?.cashFreeze && x.r.cashFreeze.key===x.key && locked(x) ? sumCents(x.r.cashItems||[]) : 0;
+    return {...base,autoYuan:automatic/100,manualYuan:manual/100,amount:(automatic+manual)/100};
+  }
+  const cashTotal=x=>Math.round(calc(x).amount*100);
+  function freezeReady(c,x){
+    return c.role===cashOwner(x) && x.r.state==='已核对' && !pending(x) && finite(calc(x).value) &&
+      calc(x).amount!=null && (!usesDistribution(x)||calibrationState(c,x)==='已校准');
+  }
+  function cashEnabled(c,x){
+    return laterCash && x.r.cashFreeze?.key===x.key && freezeReady(c,x) &&
+      c.role===cashOwner(x) && c.visiblePeople.some(p=>p.id===x.p.id);
+  }
+  function cashLines(x,editable=false){
+    const a=calc(x);
+    const auto=(a.systemCash||[]).map(l=>[e(l.item),yuan(l.cents),'大数据',e(l.reason)+'<br><small>批次 '+e(l.batch)+' · '+e(l.ref)+'</small>',...(editable?['只读']:[])]);
+    const manual=(laterCash&&x.r.cashFreeze?x.r.cashItems||[]:[]).map((v,i)=>[
+      e(v.item),yuan(v.cents),'人工 · '+e(v.author),e(v.reason)+(v.talk?'<br><small>'+e(v.talk)+' · 已谈话并经双方确认</small>':''),
+      ...(editable?['<button class="pa-link" type="button" data-editcash="'+i+'">编辑</button> <button class="pa-link" type="button" data-rmcash="'+i+'">移除</button>']:[])]);
+    if(a.amount==null)return note('扣罚数据待大数据回传。');
+    return auto.length||manual.length?table(['扣罚条目','扣罚金额','来源','判定依据',...(editable?['操作']:[])],[...auto,...manual]):'';
+  }
+  function formulaLine(x){
+    const a=calc(x),ds=a.ds||[];
+    const main=ds.filter(d=>d.m.category===base),score=ds.find(d=>d.m.category===behavior);
+    if(!score || !finite(score.input)||!finite(score.part)||!main.length||main.some(d=>!finite(d.part)))return '';
+    const pct=main.reduce((sum,d)=>sum+Number(d.m.weight),0);
+    const coeff=main.reduce((sum,d)=>sum+d.part,0)*100/pct;
+    if(!(pct>0)||pct+Number(score.m.weight)!==100||Number(score.m.manualScore?.max)!==100)return '';
+    return '<div class="cashcalc"><span>基础绩效 '+fmt(coeff)+' × '+fmt(pct)+'%</span><span>＋</span><span>综合评价 '+fmt(score.input)+' 分 ÷ 100 × '+fmt(score.m.weight)+'%</span><b>＝ '+fmt(a.total)+'（保护前加权系数）</b></div>';
+  }
+  function editCash(c,x,index=-1) {
+    if(!cashEnabled(c,x))return;
+    const old=x.r.cashItems||[], current=old[index], store=front(x.p);
+    const types=['服务规范违规','客户投诉','其他'];
+    if(['产品专家','销售主管'].includes(x.p.job))types.unshift('关键指标造假');
+    if(['展厅店长','空间店长','全功能销售总监'].includes(x.p.job))types.unshift('关键指标造假（店长连带）');
+    const date=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
+    const coefficient=fmt(calc(x).value);
+    const prior=cashTotal(x)-(current?.cents||0);
+    const parseCents=v=>{const n=Number(v);return /^\d+(?:\.\d{1,2})?$/.test(v)&&n>0&&Number.isSafeInteger(Math.round(n*100)+prior)?Math.round(n*100):0};
+    form(c,current?'编辑人工扣罚':'新增人工扣罚',
+      '<div class="cashwide cashperson"><strong>'+e(x.p.name)+'（'+e(x.p.id)+'）</strong>　'+e(x.p.job)+'　·　'+c.month+'</div>'+
+      field('扣罚条目','<select autofocus name="item" required><option value="">请选择扣罚条目</option>'+types.map(t=>'<option '+(t===current?.item?'selected':'')+'>'+e(t)+'</option>').join('')+'</select>')+
+      field('扣罚金额（元）','<input name="amount" type="text" inputmode="decimal" placeholder="填写本次金额" required value="'+(current?(current.cents/100).toFixed(2):'')+'">')+
+      '<div class="cashwide">'+field('扣罚依据','<textarea name="reason" rows="2" maxlength="500" required placeholder="填写具体事项及认定依据">'+e(current?.reason||'')+'</textarea>')+'</div>'+
+      (store?field('绩效谈话日期','<input type="date" name="talk" max="'+date+'" required value="'+e(current?.talk||'')+'">')+
+      '<label class="cashtalk"><input type="checkbox" name="confirmed" required> 店长与员工已谈话，并确认本次扣罚事项和金额</label>':'')+
+      '<div class="cashwide cashsummary"><span>本月扣罚合计 <strong data-cashtotal>'+yuan(prior+(current?.cents||0))+'</strong></span><span>冻结系数 <strong>'+coefficient+'</strong></span></div>'+
+      '<small class="cashwide">合计包含大数据自动扣罚及本月人工扣罚。请勿重复登记。</small>',
+      '确认保存',(f,d)=>{
+        if(!cashEnabled(c,x))return '当前结果已变更，请重新核对。';
+        const cents=parseCents(f.amount.trim());
+        if(!types.includes(f.item)||!f.reason.trim())return '请选择扣罚条目并填写依据。';
+        if(!cents)return '扣罚金额须大于 0，最多保留两位小数。';
+        if(store&&(!f.confirmed||!f.talk||f.talk>date))return '请登记已完成的绩效谈话并确认。';
+        const item={item:f.item,reason:f.reason.trim(),cents,talk:store?f.talk:'',author:c.role,at:now()};
+        const next=old.slice();next.splice(current?index:next.length,current?1:0,item);
+        x.r.cashItems=next;
+        save(c,x,(current?'修改':'新增')+'扣罚 · '+item.item+' '+yuan(item.cents)+'，本月合计 '+yuan(cashTotal(x)));
+      },d=>{
+        d.classList.add('cash-modal');
+        const input=d.querySelector('[name=amount]');
+        input.oninput=()=>{const v=input.value.trim(),n=parseCents(v);d.querySelector('[data-cashtotal]').textContent=v&&!n?'请核对金额':yuan(prior+n)};
+      });
+  }
+  const cashState=x=>laterCash&&x.r.state==='已核对'?(x.r.cashFreeze?'已冻结':'未冻结'):x.r.state;
+  function cashPanel(c,rows){
+    if(!['1+N店长','后台业务老师','后台HRBP'].includes(c.role))return '';
+    const list=rows.filter(x=>cashOwner(x)&&(c.role===cashOwner(x)||c.role==='后台HRBP')&&x.r.state!=='待月结');
+    c.on('[data-pr-cashmode]','click',()=>{
+      const target=new URL(location.href);
+      if(laterCash)target.searchParams.delete('manual');
+      else target.searchParams.set('manual','preview');
+      location.href=target.href;
+    });
+    c.on('[data-pr-cashfreeze]','click',(_,el)=>{
+      const x=list[+el.dataset.prCashfreeze];
+      if(!laterCash||!x||!freezeReady(c,x)||x.r.cashFreeze)return;
+      form(c,'模拟绩效冻结',note(e(x.p.name)+' · '+c.month+'　绩效系数 '+fmt(calc(x).value))+
+         note('本地演示冻结后的办理状态。人工扣罚按金额单列，不能改动已冻结的绩效系数。'),'模拟冻结',()=>{
+           if(!freezeReady(c,x)||x.r.cashFreeze)return '本期结果已变化，请重新核对。';
+           x.r.cashFreeze={key:x.key,coefficient:calc(x).value,at:now()};
+           save(c,x,'模拟绩效冻结 · 系数 '+fmt(x.r.cashFreeze.coefficient));
+         });
+    });
+    c.on('[data-pr-cash]', 'click',(_,el)=>{
+      const x=list[+el.dataset.prCash];if(x)editCash(c,x);
+    });
+    c.on('[data-pr-cashlist]', 'click',(_,el)=>{
+      const x=list[+el.dataset.prCashlist]; if(!x)return;
+      const a=calc(x);
+      c.modal(x.p.name+' · '+c.month+' 扣罚明细',formulaLine(x)+
+        (cashLines(x,cashEnabled(c,x))||note('本月无扣罚。'))+
+        note('本月扣罚合计 '+yuan(a.amount==null?null:cashTotal(x))+'　·　绩效系数 '+fmt(a.value))+
+        note('自动扣罚由大数据判定并回传，示例金额仅供演示。'),d=>{
+        for(const b of d.querySelectorAll('[data-editcash]'))b.onclick=()=>editCash(c,x,+b.dataset.editcash);
+        for(const b of d.querySelectorAll('[data-rmcash]'))b.onclick=()=>{
+          if(!cashEnabled(c,x))return;
+          const i=+b.dataset.rmcash,l=x.r.cashItems[i];
+          form(c,'移除人工扣罚',note(e(x.p.name)+' · '+e(l.item)+' '+yuan(l.cents)+'，移除后本月合计 '+yuan(cashTotal(x)-l.cents)),'确认移除',()=>{
+            if(!cashEnabled(c,x))return '当前结果已变更，请重新核对。';
+            x.r.cashItems.splice(i,1);save(c,x,'移除人工扣罚 · '+l.item+' '+yuan(l.cents));
+          })
+        }
+      });
+    });
+    const lines=list.map((x,i)=>{
+      const a=calc(x),automated=a.autoYuan==null?null:Math.round(a.autoYuan*100);
+      const acts=[btn('cashlist',i,'查看明细')];
+      if(laterCash && freezeReady(c,x)&&!x.r.cashFreeze)acts.push(btn('cashfreeze',i,'模拟冻结'));
+      if(cashEnabled(c,x))acts.push(btn('cash',i,'＋ 人工扣罚'));
+      const state=a.amount==null?'待回传':cashState(x);
+      return [e(x.p.name),e(x.p.job),'<b>'+fmt(a.value)+'</b>',yuan(automated),
+        ...(laterCash?[yuan(Math.round(a.manualYuan*100)),'<b>'+yuan(automated===null?null:cashTotal(x))+'</b>']:[]),e(state),acts.join('　')];
+    });
+    const tip=laterCash?'先模拟绩效冻结，再由店长或后台业务老师登记人工扣罚。自动扣罚仍由大数据判定。':'大数据按业务规则判定并回传扣罚金额，绩效系数保持不变。';
+    return card(laterCash?'本月扣罚 · 后续版预览':'本月扣罚 · 自动判定',
+      note(tip)+(list.length===1?formulaLine(list[0]):'')+
+      table(['员工','岗位','绩效系数','自动扣罚',...(laterCash?['人工扣罚','扣罚合计']:[]),'状态','操作'],lines,'暂无已核对的绩效结果'),
+      btn('cashmode',0,laterCash?'返回本期预览':'预览后续版 · 人工扣罚'));
+  }
+
   function results(c) {
     const personal = c.role === '小区';
     const districtView = c.role === '区域总';
@@ -1535,8 +1649,8 @@
               e(x.p.name),
               e(x.p.job),
               fmt(a.value),
-              fmt(a.amount),
-              e(x.r.state), e(x.r.distribution?.label || (usesDistribution(x) ? '—' : '该岗位已关闭正态分布')),
+              a.amount==null?"待回传":fmt(a.amount),
+              e(cashState(x)), e(x.r.distribution?.label || (usesDistribution(x) ? '—' : '该岗位已关闭正态分布')),
               btn('person', x.p.id, '查看明细'),
             ];
           }),
@@ -1573,7 +1687,7 @@
           done.length
             ? fmt(Math.min(...done.map((v) => v.value))) + ' ～ ' + fmt(Math.max(...done.map((v) => v.value)))
             : '—',
-          done.length ? fmt(done.reduce((v, d) => v + d.amount, 0)) : '—',
+          done.some(d=>d.amount==null)?'待回传':done.length ? fmt(done.reduce((v, d) => v + d.amount, 0)) : '—',
         ];
       });
     const download = window.PerfMonthlyExports;
@@ -1594,7 +1708,7 @@
       );
     }
     return (
-      f.box + appealsInbox(c, f.data) +
+      f.box + cashPanel(c,f.data) + appealsInbox(c, f.data) +
       card(
         districtView ? '所辖小区绩效结果' : '区域及门店绩效结果',
         note('系数区间和扣罚合计仅统计已核对、已发布或已归档人员。') +
@@ -1655,7 +1769,7 @@
       card(
         '我的绩效结果',
         show
-          ? `<div class="pa-stats"><div class="pa-stat"><strong>${fmt(calc(x).value)}</strong><span>最终绩效系数</span></div><div class="pa-stat"><strong>${fmt(calc(x).amount)}</strong><span>扣罚金额（元）</span></div></div>` +
+          ? `<div class="pa-stats"><div class="pa-stat"><strong>${fmt(calc(x).value)}</strong><span>最终绩效系数</span></div><div class="pa-stat"><strong>${calc(x).amount==null?"待回传":fmt(calc(x).amount)}</strong><span>扣罚金额（元）</span></div></div>` +
               note(r.state === '已发布' ? '有异议可在申诉期内提交，无异议无需操作。' : '本期结果已归档，可查看绩效明细。') +
               `<div class="pa-actions">${btn('detail', x.p.id, '查看绩效明细')}${r.state === '已发布' && appealItems(x).length ? btn('appeal', '', '提交申诉', !active(c, 'appeal')) : ''}</div>`
           : note('本期绩效结果尚未发布。'),

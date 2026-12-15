@@ -65,12 +65,6 @@
       inputs: [manualField], manualScore: { min: 0, max: 100, base: null, criteria: '结合服务记录、协作记录及异常处理情况逐项说明评分依据。' },
       rule: { kind: 'manual' }, sample: [86],
     },
-    {
-      id: 'fixed-demo-penalty', name: '示例 · 服务规范扣罚', category: '扣罚项', ...scope(common, common, []),
-      definition: '演示按已确认的服务规范违规事项扣减绩效系数。', condition: '当期存在核实后的服务规范违规事项',
-      inputs: [field('penaltyApplied','本期扣罚确认结论','是否','绩效平台 · 扣罚办理记录')], adjustValue: 0.05,
-      rule: { kind: 'penalty' }, sample: [true],
-    },
     ...[
       ['store', '新店保护', dateOfStore, 'current', [1, 0.85], '2026-10-28'],
       ['employee', '新员工保护', dateOfHire, 'cutoff15', [1, 1], '2026-10-16'],
@@ -135,7 +129,7 @@
     E101: { deliveryTimelyInvoices: 13, deliveryMonthlyInvoices: 20 },
     E011: { sales_C01: 0, sales_C02: 1, sales_C03: 0 },
     E004: { demoMarketActual: 42, demoMarketTarget: 50 },
-    E121: { personDeliveredUnits: 54 },
+    E121: { personDeliveredUnits: 60 },
   };
   // Older demo receipts support replaying a new plan against raw facts from that month.
   const priorReceipts = {
